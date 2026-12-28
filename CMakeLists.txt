@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 project(cmdeck_drivers VERSION 0.1.0 LANGUAGES CXX)
 
 option(CMDECK_DRIVERS_BUILD_TESTS "Build cmdeck_drivers host unit tests" ${PROJECT_IS_TOP_LEVEL})
-option(CMDECK_DRIVERS_BUILD_KMODS "Build signed ELF64 *.kmod driver modules (freestanding)" ON)
+option(CMDECK_DRIVERS_BUILD_DRVS "Build signed ELF64 *.drv driver modules (freestanding)" ON)
 
 if(NOT TARGET cmdeck::kernel)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../kernel/CMakeLists.txt")
@@ -88,62 +88,62 @@ target_link_libraries(cmdeck_drivers PUBLIC cmdeck::kernel)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Generic" OR CMDECK_KERNEL_FREESTANDING)
     target_compile_options(cmdeck_drivers PRIVATE -Wall -Wextra)
-    if(CMDECK_DRIVERS_BUILD_KMODS)
+    if(CMDECK_DRIVERS_BUILD_DRVS)
         set(_CMDECK_LLD_HINTS
             "C:/Program Files/LLVM/bin"
             "C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/x64/bin"
             "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/bin"
             "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/bin"
         )
-        find_program(CMDECK_KMOD_LLD NAMES ld.lld ld.lld.exe HINTS ${_CMDECK_LLD_HINTS})
-        if(CMDECK_KMOD_LLD)
+        find_program(CMDECK_DRV_LLD NAMES ld.lld ld.lld.exe HINTS ${_CMDECK_LLD_HINTS})
+        if(CMDECK_DRV_LLD)
             if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-                set(_KMOD_TARGET_FLAGS --target=aarch64-none-elf -mcpu=cortex-a72)
+                set(_DRV_TARGET_FLAGS --target=aarch64-none-elf -mcpu=cortex-a72)
             elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64")
-                set(_KMOD_TARGET_FLAGS --target=riscv64-unknown-none-elf -march=rv64imafdc_zicsr_zifencei -mabi=lp64d -mcmodel=medany -mno-relax)
+                set(_DRV_TARGET_FLAGS --target=riscv64-unknown-none-elf -march=rv64imafdc_zicsr_zifencei -mabi=lp64d -mcmodel=medany -mno-relax)
             elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "loongarch64")
                 if(KEEL_CXX_SUBCMD)
-                    set(_KMOD_TARGET_FLAGS ${KEEL_CXX_SUBCMD} -target ${KEEL_LOONGARCH64_TARGET} -fno-sanitize=undefined)
+                    set(_DRV_TARGET_FLAGS ${KEEL_CXX_SUBCMD} -target ${KEEL_LOONGARCH64_TARGET} -fno-sanitize=undefined)
                 else()
-                    set(_KMOD_TARGET_FLAGS --target=loongarch64-unknown-none-elf)
+                    set(_DRV_TARGET_FLAGS --target=loongarch64-unknown-none-elf)
                 endif()
             else()
-                set(_KMOD_TARGET_FLAGS --target=x86_64-unknown-none-elf -mno-red-zone)
+                set(_DRV_TARGET_FLAGS --target=x86_64-unknown-none-elf -mno-red-zone)
             endif()
 
-            set(_KMOD_INC_FLAGS
+            set(_DRV_INC_FLAGS
                 "-I${CMDECK_KERNEL_SOURCE_DIR}/include"
                 "-I${KEEL_ROOT_DIR}/include"
             )
             foreach(_SYS_INC IN LISTS CMDECK_FREESTANDING_SYS_INCS)
-                list(APPEND _KMOD_INC_FLAGS "-isystem${_SYS_INC}")
+                list(APPEND _DRV_INC_FLAGS "-isystem${_SYS_INC}")
             endforeach()
 
-            set(_DIAG_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/kmod/diag_kmod.cpp")
-            set(_DIAG_OBJ "${CMAKE_CURRENT_BINARY_DIR}/diag_kmod.o")
+            set(_DIAG_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/drv/diag_drv.cpp")
+            set(_DIAG_OBJ "${CMAKE_CURRENT_BINARY_DIR}/diag_drv.o")
             set(_DIAG_RAW "${CMAKE_CURRENT_BINARY_DIR}/diag_raw.elf")
             add_custom_command(
                 OUTPUT "${_DIAG_OBJ}"
-                COMMAND "${CMAKE_CXX_COMPILER}" ${_KMOD_TARGET_FLAGS}
+                COMMAND "${CMAKE_CXX_COMPILER}" ${_DRV_TARGET_FLAGS}
                     -ffreestanding -fno-exceptions -fno-rtti -nostdlib -nostdinc++ -fno-stack-protector
-                    -O2 -std=c++20 -DKEEL_FREESTANDING=1 -DCMDECK_BUILDING_KMOD=1
-                    -fPIC ${_KMOD_INC_FLAGS} -c "${_DIAG_SRC}" -o "${_DIAG_OBJ}"
+                    -O2 -std=c++20 -DKEEL_FREESTANDING=1 -DCMDECK_BUILDING_DRV=1
+                    -fPIC ${_DRV_INC_FLAGS} -c "${_DIAG_SRC}" -o "${_DIAG_OBJ}"
                 DEPENDS "${_DIAG_SRC}"
                         "${CMDECK_KERNEL_SOURCE_DIR}/include/cmdeck/abi/abi.h"
                         "${CMDECK_KERNEL_SOURCE_DIR}/include/cmdeck/abi/driver_abi.h"
-                COMMENT "Compiling ELF64 driver module diag_kmod.o"
+                COMMENT "Compiling ELF64 driver module diag_drv.o"
                 VERBATIM
             )
             add_custom_command(
                 OUTPUT "${_DIAG_RAW}"
-                COMMAND "${CMDECK_KMOD_LLD}" -shared -z max-page-size=4096 -z separate-code -z now -z noexecstack
+                COMMAND "${CMDECK_DRV_LLD}" -shared -z max-page-size=4096 -z separate-code -z now -z noexecstack
                     "${_DIAG_OBJ}" -o "${_DIAG_RAW}"
                 DEPENDS "${_DIAG_OBJ}"
-                COMMENT "Linking unsigned ELF64 module diag_raw.elf"
+                COMMENT "Linking unsigned ELF64 driver diag_raw.elf"
                 VERBATIM
             )
-            add_custom_target(cmdeck_kmod_diag_raw ALL DEPENDS "${_DIAG_RAW}")
-            set(CMDECK_DIAG_KMOD_RAW_PATH "${_DIAG_RAW}" CACHE INTERNAL "Unsigned diag.kmod ELF64 path")
+            add_custom_target(cmdeck_drv_diag_raw ALL DEPENDS "${_DIAG_RAW}")
+            set(CMDECK_DIAG_DRV_RAW_PATH "${_DIAG_RAW}" CACHE INTERNAL "Unsigned diag.drv ELF64 path")
         endif()
     endif()
 else()

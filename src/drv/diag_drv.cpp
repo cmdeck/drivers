@@ -11,22 +11,22 @@ CMDECK_ABI keel::i32 diag_probe(const cmdeck::CmdeckKernelApi* api) noexcept {
         return -1;
     }
     if (api->log_write) {
-        static constexpr char kMsg[] = "[CMDECK-KMOD] diag.kmod initialized via CMDECK_ABI!\n";
+        static constexpr char kMsg[] = "[CMDECK-DRV] diag.drv initialized via CMDECK_ABI!\n";
         api->log_write(kMsg, sizeof(kMsg) - 1u);
     }
     if (api->register_service) {
-        keel::discard(api->register_service("diag.kmod.version", reinterpret_cast<void*>(keel::usize{1u})));
+        keel::discard(api->register_service("diag.drv.version", reinterpret_cast<void*>(keel::usize{1u})));
     }
     return 0;
 }
 
 CMDECK_ABI void diag_remove(const cmdeck::CmdeckKernelApi* api) noexcept {
     if (api && api->log_write) {
-        static constexpr char kMsg[] = "[CMDECK-KMOD] diag.kmod unloaded cleanly.\n";
+        static constexpr char kMsg[] = "[CMDECK-DRV] diag.drv unloaded cleanly.\n";
         api->log_write(kMsg, sizeof(kMsg) - 1u);
     }
 }
 
 } // namespace
 
-CMDECK_DRIVER(diag_kmod, cmdeck::DriverClass::Misc, 900u, "diag_kmod", diag_probe, diag_remove)
+CMDECK_DRIVER(diag_drv, cmdeck::DriverClass::Misc, 900u, "diag_drv", diag_probe, diag_remove)

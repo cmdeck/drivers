@@ -1,6 +1,6 @@
 ﻿# cmdeck/drivers
 
-Built-in and dynamically loadable signed `*.kmod` hardware drivers for the **cmdeck** minimal bare-metal OS, communicating with [`cmdeck/kernel`](https://github.com/cmdeck/kernel) exclusively through `CMDECK_ABI`.
+Built-in and dynamically loadable signed `*.drv` hardware drivers for the **cmdeck** minimal bare-metal OS, communicating with [`cmdeck/kernel`](https://github.com/cmdeck/kernel) exclusively through `CMDECK_ABI`.
 
 ## SAST Tools
 
@@ -16,7 +16,7 @@ Built-in and dynamically loadable signed `*.kmod` hardware drivers for the **cmd
 - **Networking**: Intel `e1000` / `e1000e` / `igc`, Realtek `r8168` / `r8125`, and PCI/FDT `VirtIO-Net` with hotplug support.
 - **Display & 3D GPUs**: `VirtIO-GPU` (+ `VirGL` GLES3), Intel Gen9–Gen12 Xe (+ GuC firmware), AMD DCE/DCN, Raspberry Pi `HVS` / `V3D`, and Rockchip `VOP2` / ARM `Mali` (+ CSF firmware).
 - **Audio**: Intel/AMD HD Audio (CORB/RIRB + cyclic BDL DMA, Realtek ALC / HDMI / Generic codecs) and USB Audio HAL adapter.
-- **Loadable Modules (`*.kmod`)**: Includes `diag.kmod` demonstrating an ELF64 driver module signed with Ed25519 via `cmdeck_sign`.
+- **Loadable Drivers (`*.drv`)**: Includes `diag.drv` demonstrating an ELF64 driver module signed with Ed25519 (`DRVSIG01`) via `cmdeck_sign`.
 
 ## License
 

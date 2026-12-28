@@ -34,6 +34,7 @@
 #include "cmdeck/kernel/smp.h"
 #include "keel/format.h"
 #include "keel/fs.h"
+#include "keel/sync.h"
 
 namespace cmdeck::drivers {
 
@@ -57,10 +58,13 @@ constexpr usize kMaxVmdDomains = 4u;
 
 struct XhciSlotState {
     bool active = false;
+    mutable Mutex bus_mu{};
     XhciController xhci{};
     UsbBus bus{};
     StaticArray<UsbHidKeyboard, kMaxKbdPerBus> keyboards{};
     StaticArray<UsbHidPointer, kMaxPtrPerBus> pointers{};
+    StaticArray<u8, UsbBus::kMaxDevices> msc_bound_slots{};
+    usize msc_bound_count = 0u;
 };
 
 struct BootDriverRuntime final : public KeyboardSource, public PointerSource {
@@ -167,6 +171,56 @@ struct BootDriverRuntime final : public KeyboardSource, public PointerSource {
         }
     }
 
+    usize attach_msc_for_slot(XhciSlotState& slot) noexcept {
+        if (!slot.active) return 0u;
+        usize keep = 0u;
+        for (usize i = 0u; i < slot.msc_bound_count; ++i) {
+            const u8 sid = slot.msc_bound_slots[i];
+            if (sid != 0u && slot.bus.find_by_slot(sid) != nullptr) {
+                slot.msc_bound_slots[keep++] = sid;
+            }
+        }
+        slot.msc_bound_count = keep;
+
+        usize attached = 0u;
+        const auto devs = slot.bus.devices();
+        for (usize di = 0u; di < devs.size(); ++di) {
+            const UsbDeviceRecord& udev = devs[di];
+            if (udev.slot_id == 0u) continue;
+            bool already = false;
+            for (usize i = 0u; i < slot.msc_bound_count; ++i) {
+                if (slot.msc_bound_slots[i] == udev.slot_id) {
+                    already = true;
+                    break;
+                }
+            }
+            if (already) continue;
+            const UsbInterfaceAltInfo* bot_alt = udev.active_config.find_class_alt(0x08u, kNullOpt, u8{0x50u});
+            if (!bot_alt) {
+                if (udev.active_config.find_class_alt(0x08u) != nullptr) {
+                    keel::println("[CMDECK-USB-MSC] slot={} {:04x}:{:04x} skipped (no BOT 0x50 alt)",
+                                  udev.slot_id, udev.dev_desc.vendor_id, udev.dev_desc.product_id);
+                    if (slot.msc_bound_count < slot.msc_bound_slots.size()) {
+                        slot.msc_bound_slots[slot.msc_bound_count++] = udev.slot_id;
+                    }
+                }
+                continue;
+            }
+            // Track slot immediately so a failing/timed-out stick is probed only once per plug-in.
+            if (slot.msc_bound_count < slot.msc_bound_slots.size()) {
+                slot.msc_bound_slots[slot.msc_bound_count++] = udev.slot_id;
+            }
+            auto msc = make_unique<UsbMscDevice>();
+            if (msc && msc->init(slot.bus, udev).is_ok()) {
+                if (dm) {
+                    dm->register_block_device(keel::move(msc), "USB-MSC");
+                }
+                ++attached;
+            }
+        }
+        return attached;
+    }
+
     bool poll_ps2_key(Ps2KeyEvent& out) noexcept override {
         return ps2_kbd.is_present() && ps2_kbd.poll_event(out);
     }
@@ -175,6 +229,7 @@ struct BootDriverRuntime final : public KeyboardSource, public PointerSource {
         usize written = 0u;
         for (usize bi = 0u; bi < kMaxXhciSlots && written < out.size(); ++bi) {
             if (!xhci_slots[bi].active) continue;
+            LockGuard<Mutex> lk(xhci_slots[bi].bus_mu);
             for (usize k = 0u; k < kMaxKbdPerBus && written < out.size(); ++k) {
                 if (!xhci_slots[bi].keyboards[k].is_initialized()) continue;
                 written += xhci_slots[bi].keyboards[k].poll(
@@ -188,6 +243,7 @@ struct BootDriverRuntime final : public KeyboardSource, public PointerSource {
         usize written = 0u;
         for (usize bi = 0u; bi < kMaxXhciSlots && written < out.size(); ++bi) {
             if (!xhci_slots[bi].active) continue;
+            LockGuard<Mutex> lk(xhci_slots[bi].bus_mu);
             for (usize k = 0u; k < kMaxKbdPerBus && written < out.size(); ++k) {
                 if (!xhci_slots[bi].keyboards[k].has_companion_pointer()) continue;
                 while (written < out.size()) {
@@ -233,13 +289,21 @@ HotplugSummary hotplug_poll_trampoline(void* ctx, PageBitmapAllocator& pages) no
     auto* rt = static_cast<BootDriverRuntime*>(ctx);
     HotplugSummary total{};
     if (!rt) return total;
+    usize total_new_msc = 0u;
     for (usize i = 0u; i < kMaxXhciSlots; ++i) {
         if (!rt->xhci_slots[i].active) continue;
+        LockGuard<Mutex> lk(rt->xhci_slots[i].bus_mu);
         const auto s = rt->xhci_slots[i].bus.poll_hotplug(pages);
         total.added += s.added;
         total.removed += s.removed;
         if (s.removed > 0u) rt->detach_hid_for_slot(rt->xhci_slots[i]);
         if (s.added > 0u) rt->attach_hid_for_slot(pages, rt->xhci_slots[i]);
+        if (s.added > 0u || s.removed > 0u) {
+            total_new_msc += rt->attach_msc_for_slot(rt->xhci_slots[i]);
+        }
+    }
+    if (total_new_msc > 0u && rt->dm) {
+        rt->dm->on_hotplug_storage_added();
     }
     return total;
 }
@@ -270,6 +334,7 @@ usize usb_telemetry_trampoline(void* ctx, MutArrayRef<UsbDeviceTelemetry> out, u
     usize written = 0u;
     for (usize bi = 0u; bi < kMaxXhciSlots; ++bi) {
         if (!rt->xhci_slots[bi].active) continue;
+        LockGuard<Mutex> lk(rt->xhci_slots[bi].bus_mu);
         out_irqs += rt->xhci_slots[bi].xhci.irq_count();
         const auto devs = rt->xhci_slots[bi].bus.devices();
         for (usize d = 0u; d < devs.size() && written < out.size(); ++d) {
@@ -472,13 +537,18 @@ CMDECK_ABI i32 probe_xhci(const CmdeckKernelApi* api) noexcept {
         }
 
         // Probe USB Mass Storage BOT drives (class 0x08, protocol 0x50 — skip UASP 0x62).
-        const auto devs = slot.bus.devices();
-        for (usize di = 0u; di < devs.size(); ++di) {
-            const UsbDeviceRecord& udev = devs[di];
-            if (!udev.active_config.find_class_alt(0x08u, kNullOpt, u8{0x50u})) continue;
-            auto msc = make_unique<UsbMscDevice>();
-            if (msc && msc->init(slot.bus, udev).is_ok()) {
-                dm->register_block_device(keel::move(msc), "USB-MSC");
+        usize slot_msc = rt.attach_msc_for_slot(slot);
+        // Real SuperSpeed USB 3.0 flash drives often complete link training 200-800 ms after HCRST.
+        if (slot_msc == 0u && dm->config().mount_data_vfs && !slot.xhci.is_virtualized()) {
+            for (u32 wait_step = 0u; wait_step < 32u && slot_msc == 0u; ++wait_step) {
+                sleep_us(25000u);
+                const auto hp = slot.bus.poll_hotplug(*dm->pages());
+                if (hp.added > 0u) {
+                    if (dm->config().init_input) {
+                        rt.attach_hid_for_slot(*dm->pages(), slot);
+                    }
+                    slot_msc += rt.attach_msc_for_slot(slot);
+                }
             }
         }
         ++found;
@@ -850,6 +920,7 @@ CMDECK_ABI void remove_boot_rt(const CmdeckKernelApi*) noexcept {
         for (usize p = 0u; p < kMaxPtrPerBus; ++p) rt.xhci_slots[i].pointers[p].shutdown();
         rt.xhci_slots[i].bus.shutdown();
         rt.xhci_slots[i].xhci.shutdown();
+        rt.xhci_slots[i].msc_bound_count = 0u;
         rt.xhci_slots[i].active = false;
     }
     for (usize i = 0u; i < rt.vmd_count; ++i) {

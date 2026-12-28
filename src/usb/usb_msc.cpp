@@ -62,6 +62,14 @@ void write_be64(u8* p, u64 v) noexcept {
             }
         }
     }
+    for (usize i = 0u; i < cfg.alt_count; ++i) {
+        const UsbInterfaceAltInfo& alt = cfg.alts[i];
+        if (alt.class_code == 0x08u && alt.protocol == 0x50u &&
+            alt.find_endpoint(UsbEndpointType::Bulk, true) &&
+            alt.find_endpoint(UsbEndpointType::Bulk, false)) {
+            return &alt;
+        }
+    }
     return nullptr;
 }
 
@@ -226,6 +234,10 @@ Error UsbMscDevice::init(UsbBus& bus, const UsbDeviceRecord& dev) noexcept {
 
     const UsbInterfaceAltInfo* msc = find_best_msc_bot_alt(dev.active_config);
     if (!msc) {
+        if (dev.dev_desc.dev_class == 0x08u || dev.active_config.find_class_alt(0x08u) != nullptr) {
+            keel::println("[CMDECK-USB-MSC] slot={} {:04x}:{:04x} no BOT (0x50) bulk interface found",
+                          dev.slot_id, dev.dev_desc.vendor_id, dev.dev_desc.product_id);
+        }
         return Error{ErrorCode::NotFound, 0};
     }
     const UsbEndpointInfo* ep_in = msc->find_endpoint(UsbEndpointType::Bulk, true);
@@ -357,6 +369,9 @@ Error UsbMscDevice::init(UsbBus& bus, const UsbDeviceRecord& dev) noexcept {
     }
 
     if (m_block_size == 0u || m_block_count == 0u) {
+        keel::println("[CMDECK-USB-MSC] slot={} {:04x}:{:04x} invalid geometry blocks={} bs={}",
+                      dev.slot_id, dev.dev_desc.vendor_id, dev.dev_desc.product_id,
+                      m_block_count, m_block_size);
         shutdown_locked();
         return Error{ErrorCode::InvalidData, 0};
     }

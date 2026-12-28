@@ -521,9 +521,18 @@ UsbHotplugSummary UsbBus::poll_hotplug(PageBitmapAllocator& pages) {
     if (!m_force_rescan && m_xhci->is_irq_enabled() && !m_xhci->has_port_change_pending()) {
         bool any_retry = false;
         for (u8 p = 1u; p <= ports; ++p) {
-            if (p < m_port_fail_strikes.size() &&
-                m_port_fail_strikes[p] > 0u &&
-                m_port_fail_strikes[p] < 3u) {
+            bool has_dev = false;
+            for (usize i = 0u; i < m_devices.size(); ++i) {
+                if (m_devices[i].root_port == p) {
+                    has_dev = true;
+                    break;
+                }
+            }
+            const bool below_strikes = (p >= m_port_fail_strikes.size() || m_port_fail_strikes[p] < 3u);
+            if ((p < m_port_fail_strikes.size() &&
+                 m_port_fail_strikes[p] > 0u &&
+                 m_port_fail_strikes[p] < 3u) ||
+                (!has_dev && below_strikes && m_xhci->is_port_connected(p))) {
                 any_retry = true;
                 break;
             }
@@ -565,9 +574,11 @@ UsbHotplugSummary UsbBus::poll_hotplug(PageBitmapAllocator& pages) {
         const bool retry_pending = (p < m_port_fail_strikes.size()) &&
                                    (m_port_fail_strikes[p] > 0u) &&
                                    (m_port_fail_strikes[p] < 3u);
-        if (!has_existing && connected && (changed || force_all || retry_pending)) {
-            // 25 ms debounce for real USB-C / XMOS DSP hot-plug bounce before port reset.
-            if (changed || retry_pending) {
+        const bool unenum_connected = !has_existing && connected &&
+                                      (p >= m_port_fail_strikes.size() || m_port_fail_strikes[p] < 3u);
+        if (!has_existing && connected && (changed || force_all || retry_pending || unenum_connected)) {
+            // 25 ms debounce for real USB-C / XMOS DSP / SuperSpeed hot-plug bounce before port reset.
+            if (changed || retry_pending || unenum_connected) {
                 if (sched_is_active()) {
                     sched_sleep_ns(25000000ULL);
                 } else {
@@ -624,6 +635,9 @@ Result<usize> UsbBus::enumerate(PageBitmapAllocator& pages, XhciController& xhci
         }
         UsbSpeed speed = UsbSpeed::Unknown;
         if (xhci.reset_and_enable_root_port(p, speed).is_err() || speed == UsbSpeed::Unknown) {
+            if (p < m_port_fail_strikes.size()) {
+                m_port_fail_strikes[p] = 1u;
+            }
             bool dummy = false;
             keel::discard(xhci.query_and_ack_port_change(p, dummy));
             continue;
@@ -634,6 +648,8 @@ Result<usize> UsbBus::enumerate(PageBitmapAllocator& pages, XhciController& xhci
             if (m_devices[dev_idx].is_hub()) {
                 keel::discard(usb_enumerate_hub_children(pages, xhci, *this, dev_idx));
             }
+        } else if (p < m_port_fail_strikes.size()) {
+            m_port_fail_strikes[p] = 1u;
         }
         // Clear initial boot CSC / latched Port Status Change so the first poll_hotplug stays idle.
         bool dummy = false;

@@ -683,6 +683,20 @@ Error XhciController::init_pci(PageBitmapAllocator& pages,
         return Error{ErrorCode::TimedOut, 3};
     }
 
+    // Ensure Port Power (PP) is asserted on all root ports before enumeration.
+    bool powered_any = false;
+    for (u8 p = 1u; p <= m_max_ports; ++p) {
+        const usize p_off = port_reg_off(p);
+        const u32 sc = op_read32(p_off);
+        if ((sc & kPortScPp) == 0u) {
+            op_write32(p_off, (sc & ~kPortScRw1cMask) | kPortScPp);
+            powered_any = true;
+        }
+    }
+    if (powered_any) {
+        sleep_us(20000u);
+    }
+
     m_slots.clear();
     m_slots.resize(kMaxSlots + 1u);
 

@@ -2,7 +2,7 @@
 
 #if defined(KEEL_FREESTANDING)
 
-#include "cmdeck/abi/kabi.h"
+#include "cmdeck/abi/driver_abi.h"
 #include "cmdeck/drivers/amd_display.h"
 #include "cmdeck/drivers/hda_audio.h"
 #include "cmdeck/drivers/i2c_hid.h"
@@ -362,7 +362,7 @@ void native_gles3_release_trampoline(void* ctx) noexcept {
     }
 }
 
-CMDECK_KABI i32 probe_ps2(const CmdeckKernelApi* api) noexcept {
+CMDECK_ABI i32 probe_ps2(const CmdeckKernelApi* api) noexcept {
     if (!api || !api->device_manager) return -1;
     auto* dm = static_cast<DeviceManager*>(api->device_manager);
     if (!dm->config().init_input) return -1;
@@ -375,7 +375,7 @@ CMDECK_KABI i32 probe_ps2(const CmdeckKernelApi* api) noexcept {
     return 0;
 }
 
-CMDECK_KABI i32 probe_i2c_hid(const CmdeckKernelApi* api) noexcept {
+CMDECK_ABI i32 probe_i2c_hid(const CmdeckKernelApi* api) noexcept {
     if (!api || !api->device_manager) return -1;
     auto* dm = static_cast<DeviceManager*>(api->device_manager);
     if (!dm->config().init_input) return -1;
@@ -446,7 +446,7 @@ CMDECK_KABI i32 probe_i2c_hid(const CmdeckKernelApi* api) noexcept {
     return -1;
 }
 
-CMDECK_KABI i32 probe_xhci(const CmdeckKernelApi* api) noexcept {
+CMDECK_ABI i32 probe_xhci(const CmdeckKernelApi* api) noexcept {
     if (!api || !api->device_manager) return -1;
     auto* dm = static_cast<DeviceManager*>(api->device_manager);
     if (!dm->is_pcie_ready() || !dm->pages()) return -1;
@@ -490,7 +490,7 @@ CMDECK_KABI i32 probe_xhci(const CmdeckKernelApi* api) noexcept {
     return (found > 0u) ? 0 : -1;
 }
 
-CMDECK_KABI i32 probe_storage_pci_fdt(const CmdeckKernelApi* api) noexcept {
+CMDECK_ABI i32 probe_storage_pci_fdt(const CmdeckKernelApi* api) noexcept {
     if (!api || !api->device_manager) return -1;
     auto* dm = static_cast<DeviceManager*>(api->device_manager);
     if (!dm->pages()) return -1;
@@ -572,7 +572,7 @@ CMDECK_KABI i32 probe_storage_pci_fdt(const CmdeckKernelApi* api) noexcept {
     return (found > 0u) ? 0 : -1;
 }
 
-CMDECK_KABI i32 probe_nics(const CmdeckKernelApi* api) noexcept {
+CMDECK_ABI i32 probe_nics(const CmdeckKernelApi* api) noexcept {
     if (!api || !api->device_manager) return -1;
     auto* dm = static_cast<DeviceManager*>(api->device_manager);
     if (!dm->pages()) return -1;
@@ -598,7 +598,7 @@ CMDECK_KABI i32 probe_nics(const CmdeckKernelApi* api) noexcept {
     return -1;
 }
 
-CMDECK_KABI i32 probe_virtio_gpu(const CmdeckKernelApi* api) noexcept {
+CMDECK_ABI i32 probe_virtio_gpu(const CmdeckKernelApi* api) noexcept {
     if (!api || !api->device_manager) return -1;
     auto* dm = static_cast<DeviceManager*>(api->device_manager);
     if (!dm->config().map_framebuffer || !dm->pages()) return -1;
@@ -633,7 +633,7 @@ CMDECK_KABI i32 probe_virtio_gpu(const CmdeckKernelApi* api) noexcept {
     return -1;
 }
 
-CMDECK_KABI i32 probe_native_gpu(const CmdeckKernelApi* api) noexcept {
+CMDECK_ABI i32 probe_native_gpu(const CmdeckKernelApi* api) noexcept {
     if (!api || !api->device_manager) return -1;
     auto* dm = static_cast<DeviceManager*>(api->device_manager);
     if (!dm->config().map_framebuffer || !dm->pages()) return -1;
@@ -766,7 +766,7 @@ CMDECK_KABI i32 probe_native_gpu(const CmdeckKernelApi* api) noexcept {
     return -1;
 }
 
-CMDECK_KABI i32 probe_audio(const CmdeckKernelApi* api) noexcept {
+CMDECK_ABI i32 probe_audio(const CmdeckKernelApi* api) noexcept {
     if (!api || !api->device_manager) return -1;
     auto* dm = static_cast<DeviceManager*>(api->device_manager);
     if (!dm->pages()) return -1;
@@ -828,7 +828,7 @@ CMDECK_KABI i32 probe_audio(const CmdeckKernelApi* api) noexcept {
     return -1;
 }
 
-CMDECK_KABI void remove_boot_rt(const CmdeckKernelApi*) noexcept {
+CMDECK_ABI void remove_boot_rt(const CmdeckKernelApi*) noexcept {
     auto& rt = runtime();
     if (usb_audio_is_bus_attached()) {
         usb_audio_detach_bus();

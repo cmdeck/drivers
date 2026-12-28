@@ -1,6 +1,6 @@
 ﻿# cmdeck/drivers
 
-Built-in and dynamically loadable signed `*.kmod` hardware drivers for the **cmdeck** minimal bare-metal OS, communicating with [`cmdeck/kernel`](https://github.com/cmdeck/kernel) exclusively through `CMDECK_KABI`.
+Built-in and dynamically loadable signed `*.kmod` hardware drivers for the **cmdeck** minimal bare-metal OS, communicating with [`cmdeck/kernel`](https://github.com/cmdeck/kernel) exclusively through `CMDECK_ABI`.
 
 ## SAST Tools
 

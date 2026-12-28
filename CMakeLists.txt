@@ -128,7 +128,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Generic" OR CMDECK_KERNEL_FREESTANDING)
                     -ffreestanding -fno-exceptions -fno-rtti -nostdlib -nostdinc++ -fno-stack-protector
                     -O2 -std=c++20 -DKEEL_FREESTANDING=1 -DCMDECK_BUILDING_KMOD=1
                     -fPIC ${_KMOD_INC_FLAGS} -c "${_DIAG_SRC}" -o "${_DIAG_OBJ}"
-                DEPENDS "${_DIAG_SRC}" "${CMDECK_KERNEL_SOURCE_DIR}/include/cmdeck/abi/kabi.h"
+                DEPENDS "${_DIAG_SRC}"
+                        "${CMDECK_KERNEL_SOURCE_DIR}/include/cmdeck/abi/abi.h"
+                        "${CMDECK_KERNEL_SOURCE_DIR}/include/cmdeck/abi/driver_abi.h"
                 COMMENT "Compiling ELF64 driver module diag_kmod.o"
                 VERBATIM
             )

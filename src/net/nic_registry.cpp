@@ -31,7 +31,7 @@ UniquePtr<NetDevice> probe_best_nic(PageBitmapAllocator& pages,
         for (usize i = 0u; i < pci->devices().size(); ++i) {
             const PcieDeviceInfo& pd = pci->devices()[i];
             if (pd.class_code == 0x02u) {
-                keel::println("[KEEL-BARE] PCI NIC candidate: {:x}:{:x} (sub=0x{:x})",
+                keel::println("[CMDECK] PCI NIC candidate: {:x}:{:x} (sub=0x{:x})",
                               pd.vendor_id, pd.device_id, pd.subclass);
             }
             if (is_intel_e1000e_pci_id(pd.vendor_id, pd.device_id)) {

@@ -695,7 +695,7 @@ Error VirtioGpuDevice::setup_display_and_caps_locked(PageBitmapAllocator& pages,
         e = try_setup_scanout_2d(kVirtioGpuFormatB8G8R8X8Unorm, &rt);
     }
     if (e.is_err()) {
-        keel::println("[KEEL-BARE] VirtIO-GPU scanout setup failed: resp=0x{:x} (virgl={} capset_id={} caps={})",
+        keel::println("[CMDECK] VirtIO-GPU scanout setup failed: resp=0x{:x} (virgl={} capset_id={} caps={})",
                       rt, m_has_virgl ? "yes" : "no", m_capset_id, m_virgl_caps.size());
         return e;
     }

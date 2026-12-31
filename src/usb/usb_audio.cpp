@@ -96,9 +96,12 @@ void write_le32(u8* p, u32 v) noexcept {
         i32 score = 0;
         if (f.supports_rate(sample_rate)) {
             score += 1000;
-        } else if (topo.version == UsbAudioVersion::Uac2) {
-            // UAC 2.0 clock sources may accept dynamic rates not listed in pre-RANGE descriptors.
+        } else if (topo.version == UsbAudioVersion::Uac2 &&
+                   f.sample_rate_count == 0u && f.sample_rate_max == 0u) {
+            // Only permit unlisted UAC 2.0 rates when neither descriptors nor RANGE populated any rate list.
             score += 500;
+        } else {
+            continue;
         }
         // Prefer closest channel count that covers `min_channels`.
         const u32 extra_ch = as<u32>(f.channels) - min_channels;
@@ -119,8 +122,7 @@ void write_le32(u8* p, u32 v) noexcept {
 struct UsbAudioRegistryState {
     Mutex mu;
     bool bus_attached = false;
-    Array<UniquePtr<UsbAudioDevice>> devices{};
-    Array<UniquePtr<UsbAudioDevice>> retired_devices{};
+    Array<Arc<UsbAudioDevice>> devices{};
 };
 
 constinit IrqSpinLock g_reg_init_lock{};
@@ -244,6 +246,69 @@ Error UsbAudioDevice::query_uac2_clock_ranges() noexcept {
     return Error::ok();
 }
 
+Error UsbAudioDevice::select_uac2_clock_pin(u8 selector_id, u8& io_clock_id) noexcept {
+    if (!m_topo || m_topo->version != UsbAudioVersion::Uac2 || selector_id == 0u) {
+        return Error::ok();
+    }
+    const UsbAudioClockSelector* sel = m_topo->find_clock_selector(selector_id);
+    if (!sel || sel->pin_count == 0u) {
+        return Error::ok();
+    }
+
+    // Read active 1-based pin via UAC 2.0 CX_CLOCK_SELECTOR_CONTROL (0x0100).
+    u8 cur_pin = 0u;
+    const UsbSetupPacket get_pin{
+        0xA1u, // Class | Interface | IN
+        0x01u, // UAC2 CUR
+        0x0100u, // CX_CLOCK_SELECTOR_CONTROL (1) << 8
+        as<u16>((as<u32>(selector_id) << 8) | as<u32>(m_topo->control_iface)),
+        1u,
+    };
+    const bool got_cur = uac_control_xfer(get_pin, MutByteRef(&cur_pin, 1u), {}, 500u).is_ok() &&
+                         cur_pin >= 1u && as<usize>(cur_pin) <= sel->pin_count;
+
+    // Locate the 1-based pin matching `io_clock_id` (or first programmable clock source).
+    u8 target_pin = 0u;
+    for (usize i = 0u; i < sel->pin_count; ++i) {
+        if (io_clock_id != 0u && sel->pin_clock_ids[i] == io_clock_id) {
+            target_pin = as<u8>(i + 1u);
+            break;
+        }
+    }
+    if (target_pin == 0u) {
+        for (usize i = 0u; i < sel->pin_count; ++i) {
+            const UsbAudioClockSource* c = m_topo->find_clock(sel->pin_clock_ids[i]);
+            if (c && c->has_freq_control) {
+                target_pin = as<u8>(i + 1u);
+                break;
+            }
+        }
+    }
+    if (target_pin == 0u) {
+        target_pin = got_cur ? cur_pin : 1u;
+    }
+
+    if (sel->writable && (!got_cur || cur_pin != target_pin)) {
+        const UsbSetupPacket set_pin{
+            0x21u, // Class | Interface | OUT
+            0x01u, // UAC2 CUR
+            0x0100u, // CX_CLOCK_SELECTOR_CONTROL (1) << 8
+            as<u16>((as<u32>(selector_id) << 8) | as<u32>(m_topo->control_iface)),
+            1u,
+        };
+        if (uac_control_xfer(set_pin, {}, ByteRef(&target_pin, 1u), 500u).is_ok()) {
+            cur_pin = target_pin;
+        }
+    } else if (!got_cur) {
+        cur_pin = target_pin;
+    }
+
+    if (cur_pin >= 1u && as<usize>(cur_pin) <= sel->pin_count) {
+        io_clock_id = sel->pin_clock_ids[as<usize>(cur_pin) - 1u];
+    }
+    return Error::ok();
+}
+
 Error UsbAudioDevice::unmute_feature_units() noexcept {
     if (!m_topo) return Error::ok();
     const bool is_uac2 = (m_topo->version == UsbAudioVersion::Uac2);
@@ -340,6 +405,11 @@ Error UsbAudioDevice::init(PageBitmapAllocator& pages,
         keel::discard(bus.set_interface(m_slot_id, m_topo->streaming_ifaces[i], 0u));
     }
 
+    // Ensure any UAC 2.0 Clock Selectors are switched to a valid programmable Clock Source before querying ranges.
+    for (usize si = 0u; si < m_topo->clock_selector_count; ++si) {
+        u8 preferred_clk = 0u;
+        keel::discard(select_uac2_clock_pin(m_topo->clock_selectors[si].id, preferred_clk));
+    }
     keel::discard(query_uac2_clock_ranges());
     keel::discard(unmute_feature_units());
 
@@ -428,10 +498,19 @@ Error UsbAudioDevice::set_sample_rate(u32 sample_rate,
     }
 
     if (m_topo->version == UsbAudioVersion::Uac2) {
+        u8 selector_ids[2] = {
+            out_fmt ? out_fmt->clock_selector_id : u8{0u},
+            in_fmt ? in_fmt->clock_selector_id : u8{0u},
+        };
         u8 clock_ids[2] = {
             out_fmt ? out_fmt->clock_id : u8{0u},
             in_fmt ? in_fmt->clock_id : u8{0u},
         };
+        for (usize ci = 0u; ci < 2u; ++ci) {
+            if (selector_ids[ci] != 0u) {
+                keel::discard(select_uac2_clock_pin(selector_ids[ci], clock_ids[ci]));
+            }
+        }
         if (clock_ids[0] == 0u && clock_ids[1] == 0u && m_topo->clock_count > 0u) {
             clock_ids[0] = m_topo->clocks[0].id;
         }
@@ -441,16 +520,21 @@ Error UsbAudioDevice::set_sample_rate(u32 sample_rate,
             const u8 cid = clock_ids[ci];
             if (cid == 0u) continue;
             if (ci == 1u && cid == clock_ids[0]) continue;
-            const UsbSetupPacket set_cur{
-                0x21u, // Class | Interface | OUT
-                0x01u, // UAC2 CUR
-                0x0100u, // CS_SAM_FREQ_CONTROL (1) << 8
-                as<u16>((as<u32>(cid) << 8) | as<u32>(m_topo->control_iface)),
-                4u,
-            };
-            const Error err = uac_control_xfer(set_cur, {}, ByteRef(rate_buf, 4u), 1000u);
-            if (err.is_err()) {
-                return err;
+
+            const UsbAudioClockSource* clk_desc = m_topo->find_clock(cid);
+            const bool can_write_freq = (!clk_desc || clk_desc->has_freq_control);
+            if (can_write_freq) {
+                const UsbSetupPacket set_cur{
+                    0x21u, // Class | Interface | OUT
+                    0x01u, // UAC2 CUR
+                    0x0100u, // CS_SAM_FREQ_CONTROL (1) << 8
+                    as<u16>((as<u32>(cid) << 8) | as<u32>(m_topo->control_iface)),
+                    4u,
+                };
+                const Error err = uac_control_xfer(set_cur, {}, ByteRef(rate_buf, 4u), 1000u);
+                if (err.is_err()) {
+                    return err;
+                }
             }
             if (!m_quirks.skip_clock_valid_check) {
                 const u64 deadline_ns = monotonic_ns() + as<u64>(m_quirks.clock_valid_timeout_ms) * 1000000ULL;
@@ -471,6 +555,30 @@ Error UsbAudioDevice::set_sample_rate(u32 sample_rate,
                         break;
                     }
                     sleep_us(10000u);
+                }
+            }
+
+            // Read back UAC 2.0 CS_SAM_FREQ_CONTROL (GET_CUR) to confirm the hardware accepted `sample_rate`.
+            u8 cur_rate_buf[4]{};
+            const UsbSetupPacket get_cur_rate{
+                0xA1u, // Class | Interface | IN
+                0x01u, // UAC2 CUR
+                0x0100u, // CS_SAM_FREQ_CONTROL (1) << 8
+                as<u16>((as<u32>(cid) << 8) | as<u32>(m_topo->control_iface)),
+                4u,
+            };
+            if (m_bus && m_bus->controller()) {
+                auto gr = m_bus->controller()->control_transfer(
+                    m_slot_id, get_cur_rate, MutByteRef(cur_rate_buf, 4u), {}, 500u
+                );
+                if (m_quirks.ctl_msg_delay_us > 0u) {
+                    sleep_us(m_quirks.ctl_msg_delay_us);
+                }
+                if (gr.is_ok() && gr.value() >= 4u) {
+                    const u32 actual_rate = read_le32(cur_rate_buf);
+                    if (actual_rate != 0u && actual_rate != sample_rate) {
+                        return Error{ErrorCode::NotSupported, 0};
+                    }
                 }
             }
         }
@@ -553,6 +661,9 @@ Error UsbAudioDevice::open_stream(const UsbAudioStreamConfig& cfg) noexcept {
         return Error{ErrorCode::InvalidArgument, 0};
     }
     LockGuard<Mutex> guard(m_lifecycle_mu);
+    if (is_disconnected()) {
+        return Error{ErrorCode::NotFound, 0};
+    }
     if (m_stream_open || m_streaming) {
         return Error{ErrorCode::AlreadyExists, 0};
     }
@@ -1257,7 +1368,7 @@ Result<usize> usb_audio_attach_buses(PageBitmapAllocator& pages, ArrayRef<UsbBus
         const ArrayRef<UsbDeviceRecord> devs = bus_ptr->devices();
         for (usize i = 0u; i < devs.size(); ++i) {
             if (!is_usb_audio_device(devs[i])) continue;
-            UniquePtr<UsbAudioDevice> dev = make_unique<UsbAudioDevice>();
+            Arc<UsbAudioDevice> dev = make_arc<UsbAudioDevice>();
             if (!dev) return Error{ErrorCode::Overflow, 0};
             const Error ierr = dev->init(pages, *bus_ptr, devs[i]);
             if (ierr.is_ok()) {
@@ -1288,24 +1399,12 @@ UsbHotplugSummary usb_audio_sync_buses(PageBitmapAllocator& pages, ArrayRef<UsbB
         reg.bus_attached = true;
         listener = g_hotplug_listener;
 
-        // Reap any previously unplugged devices whose streams have now been closed.
-        usize rw = 0u;
-        for (usize i = 0u; i < reg.retired_devices.size(); ++i) {
-            if (reg.retired_devices[i] && reg.retired_devices[i]->is_stream_open()) {
-                if (rw != i) {
-                    reg.retired_devices[rw] = keel::move(reg.retired_devices[i]);
-                }
-                ++rw;
-            } else if (reg.retired_devices[i]) {
-                reg.retired_devices[i]->shutdown();
-            }
-        }
-        reg.retired_devices.resize(rw);
-
         // 1. Detect and detach removed devices across all attached USB buses.
+        // Active streams hold their own `Arc<UsbAudioDevice>` and observe `is_disconnected() == true`
+        // without any Use-After-Free risk; once the last `Arc` drops, `~UsbAudioDevice()` frees DMA buffers.
         usize dw = 0u;
         for (usize i = 0u; i < reg.devices.size(); ++i) {
-            UniquePtr<UsbAudioDevice>& entry = reg.devices[i];
+            Arc<UsbAudioDevice>& entry = reg.devices[i];
             if (!entry) continue;
             bool still_present = false;
             for (usize bi = 0u; bi < buses.size() && !still_present; ++bi) {
@@ -1335,11 +1434,7 @@ UsbHotplugSummary usb_audio_sync_buses(PageBitmapAllocator& pages, ArrayRef<UsbB
                 removed_ids[removed_id_count++].assign(entry->device_id());
             }
             entry->mark_disconnected();
-            if (entry->is_stream_open()) {
-                reg.retired_devices.push_back(keel::move(entry));
-            } else {
-                entry->shutdown();
-            }
+            entry.reset();
             ++summary.removed;
         }
         reg.devices.resize(dw);
@@ -1361,7 +1456,7 @@ UsbHotplugSummary usb_audio_sync_buses(PageBitmapAllocator& pages, ArrayRef<UsbB
                     }
                 }
                 if (already) continue;
-                UniquePtr<UsbAudioDevice> dev = make_unique<UsbAudioDevice>();
+                Arc<UsbAudioDevice> dev = make_arc<UsbAudioDevice>();
                 if (!dev) break;
                 if (dev->init(pages, *bus_ptr, rec).is_ok()) {
                     if (added_id_count < added_ids.size()) {
@@ -1397,18 +1492,14 @@ void usb_audio_detach_bus() noexcept {
     reg.bus_attached = false;
     for (usize i = 0u; i < reg.devices.size(); ++i) {
         if (reg.devices[i]) {
-            reg.devices[i]->shutdown();
+            reg.devices[i]->mark_disconnected();
+            if (!reg.devices[i]->is_stream_open()) {
+                reg.devices[i]->shutdown();
+            }
         }
     }
     reg.devices.clear();
     reg.devices.shrink_to_fit();
-    for (usize i = 0u; i < reg.retired_devices.size(); ++i) {
-        if (reg.retired_devices[i]) {
-            reg.retired_devices[i]->shutdown();
-        }
-    }
-    reg.retired_devices.clear();
-    reg.retired_devices.shrink_to_fit();
 }
 
 bool usb_audio_is_bus_attached() noexcept {
@@ -1429,25 +1520,25 @@ usize usb_audio_device_count() noexcept {
     return reg.devices.size();
 }
 
-UsbAudioDevice* usb_audio_device_at(usize index) noexcept {
+Arc<UsbAudioDevice> usb_audio_device_at(usize index) noexcept {
     UsbAudioRegistryState& reg = ensure_registry();
     LockGuard<Mutex> guard(reg.mu);
-    if (index >= reg.devices.size()) return nullptr;
-    return reg.devices[index].get();
+    if (index >= reg.devices.size()) return {};
+    return reg.devices[index];
 }
 
-UsbAudioDevice* usb_audio_find_device(StringRef device_id) noexcept {
+Arc<UsbAudioDevice> usb_audio_find_device(StringRef device_id) noexcept {
     UsbAudioRegistryState& reg = ensure_registry();
     LockGuard<Mutex> guard(reg.mu);
     if (device_id.empty()) {
-        return reg.devices.empty() ? nullptr : reg.devices[0].get();
+        return reg.devices.empty() ? Arc<UsbAudioDevice>{} : reg.devices[0];
     }
     for (usize i = 0u; i < reg.devices.size(); ++i) {
         if (reg.devices[i] && reg.devices[i]->device_id() == device_id) {
-            return reg.devices[i].get();
+            return reg.devices[i];
         }
     }
-    return nullptr;
+    return {};
 }
 
 #endif // KEEL_FREESTANDING

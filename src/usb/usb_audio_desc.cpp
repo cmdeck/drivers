@@ -36,30 +36,31 @@ namespace {
     return UsbAudioPcmFormat::Unknown;
 }
 
-struct ClockSelectorEntry {
-    u8 id = 0u;
-    u8 first_source_id = 0u;
-};
-
 [[nodiscard]] u8 resolve_clock_source_id(u8 raw_id,
-                                         const StaticArray<ClockSelectorEntry, 8>& selectors,
-                                         usize selector_count,
-                                         const UsbAudioTopology& topo) noexcept {
+                                         const UsbAudioTopology& topo,
+                                         u8& out_selector_id) noexcept {
+    out_selector_id = 0u;
     if (raw_id == 0u) return 0u;
     if (topo.find_clock(raw_id) != nullptr) {
         return raw_id;
     }
     u8 cur = raw_id;
     for (usize depth = 0u; depth < 4u; ++depth) {
-        bool found = false;
-        for (usize i = 0u; i < selector_count; ++i) {
-            if (selectors[i].id == cur) {
-                cur = selectors[i].first_source_id;
-                found = true;
+        const UsbAudioClockSelector* sel = topo.find_clock_selector(cur);
+        if (!sel || sel->pin_count == 0u) break;
+        if (out_selector_id == 0u) {
+            out_selector_id = sel->id;
+        }
+        // Prefer the first pin backed by a programmable Clock Source; otherwise pin 1.
+        u8 chosen = sel->pin_clock_ids[0];
+        for (usize p = 0u; p < sel->pin_count; ++p) {
+            const UsbAudioClockSource* c = topo.find_clock(sel->pin_clock_ids[p]);
+            if (c && c->has_freq_control) {
+                chosen = c->id;
                 break;
             }
         }
-        if (!found) break;
+        cur = chosen;
         if (topo.find_clock(cur) != nullptr) return cur;
     }
     return raw_id;
@@ -105,9 +106,6 @@ void parse_ac_descriptors(const UsbDeviceRecord& dev,
     const ByteRef cs = dev.slice_raw_config(ac_alt.cs_offset, ac_alt.cs_length);
     if (cs.empty()) return;
 
-    StaticArray<ClockSelectorEntry, 8> selectors{};
-    usize selector_count = 0u;
-
     usize pos = 0u;
     while (pos + 3u <= cs.size()) {
         const usize dlen = as<usize>(cs[pos]);
@@ -130,22 +128,22 @@ void parse_ac_descriptors(const UsbDeviceRecord& dev,
                 // INPUT_TERMINAL
                 if (is_uac2 && dlen >= 17u) {
                     add_terminal(topo, UsbAudioTerminal{
-                        p[3], true, read_le16(p + 4u), p[7], p[8], 0u
+                        p[3], true, read_le16(p + 4u), p[7], 0u, p[8], 0u
                     });
                 } else if (!is_uac2 && dlen >= 12u) {
                     add_terminal(topo, UsbAudioTerminal{
-                        p[3], true, read_le16(p + 4u), 0u, p[7], 0u
+                        p[3], true, read_le16(p + 4u), 0u, 0u, p[7], 0u
                     });
                 }
             } else if (subtype == 0x03u) {
                 // OUTPUT_TERMINAL (p[7] = bSourceID in both UAC 1.0 and UAC 2.0)
                 if (is_uac2 && dlen >= 12u) {
                     add_terminal(topo, UsbAudioTerminal{
-                        p[3], false, read_le16(p + 4u), p[8], 0u, p[7]
+                        p[3], false, read_le16(p + 4u), p[8], 0u, 0u, p[7]
                     });
                 } else if (!is_uac2 && dlen >= 9u) {
                     add_terminal(topo, UsbAudioTerminal{
-                        p[3], false, read_le16(p + 4u), 0u, 0u, p[7]
+                        p[3], false, read_le16(p + 4u), 0u, 0u, 0u, p[7]
                     });
                 }
             } else if (subtype == 0x06u && dlen >= 7u) {
@@ -174,26 +172,44 @@ void parse_ac_descriptors(const UsbDeviceRecord& dev,
                     cs_ent.id = p[3];
                     cs_ent.attributes = p[4];
                     cs_ent.controls = p[5];
-                    cs_ent.has_freq_control = (p[5] & 0x03u) != 0u;
+                    // UAC 2.0 Table 4-6 bmControls[1:0]: 00 = none, 01 = host read-only, 11 = host programmable (RW).
+                    cs_ent.has_freq_control = (p[5] & 0x03u) == 0x03u;
                     topo.clocks[topo.clock_count++] = cs_ent;
                 }
             } else if (is_uac2 && subtype == 0x0Bu && dlen >= 6u) {
-                // UAC 2.0 CLOCK_SELECTOR
+                // UAC 2.0 CLOCK_SELECTOR: [len, 0x24, 0x0B, bClockID, bNrInPins, baCSourceID(1..P), bmControls, iClockSelector]
                 const u8 nr_pins = p[4];
-                if (nr_pins > 0u && dlen >= 5u + as<usize>(nr_pins) && selector_count < 8u) {
-                    selectors[selector_count++] = ClockSelectorEntry{p[3], p[5]};
+                if (nr_pins > 0u && dlen >= 5u + as<usize>(nr_pins) &&
+                    topo.clock_selector_count < kUsbAudioMaxClocks) {
+                    UsbAudioClockSelector sel{};
+                    sel.id = p[3];
+                    const usize copy_pins = (as<usize>(nr_pins) < kUsbAudioMaxClockPins)
+                                                ? as<usize>(nr_pins)
+                                                : kUsbAudioMaxClockPins;
+                    for (usize pi = 0u; pi < copy_pins; ++pi) {
+                        sel.pin_clock_ids[pi] = p[5u + pi];
+                    }
+                    sel.pin_count = copy_pins;
+                    if (dlen >= 6u + as<usize>(nr_pins)) {
+                        sel.controls = p[5u + as<usize>(nr_pins)];
+                        sel.writable = (sel.controls & 0x03u) == 0x03u;
+                    }
+                    topo.clock_selectors[topo.clock_selector_count++] = sel;
                 }
             }
         }
         pos += dlen;
     }
 
-    // Resolve terminals pointing through a Clock Selector to their underlying Clock Source ID.
-    if (selector_count > 0u) {
+    // Resolve terminals pointing through a Clock Selector to their underlying Clock Source ID,
+    // retaining `clock_selector_id` so runtime `GET_CUR` / `SET_CUR` can switch or query the active pin.
+    if (topo.clock_selector_count > 0u) {
         for (usize i = 0u; i < topo.terminal_count; ++i) {
+            u8 sel_id = 0u;
             topo.terminals[i].clock_id = resolve_clock_source_id(
-                topo.terminals[i].clock_id, selectors, selector_count, topo
+                topo.terminals[i].clock_id, topo, sel_id
             );
+            topo.terminals[i].clock_selector_id = sel_id;
         }
     }
 }
@@ -335,6 +351,7 @@ void parse_as_alt(const UsbDeviceRecord& dev,
     if (const UsbAudioTerminal* term = topo.find_terminal(fmt.terminal_link)) {
         if (as_channels == 0u) as_channels = resolve_terminal_channels(topo, fmt.terminal_link);
         if (fmt.clock_id == 0u) fmt.clock_id = term->clock_id;
+        if (fmt.clock_selector_id == 0u) fmt.clock_selector_id = term->clock_selector_id;
     }
     if (as_channels == 0u || as<u32>(as_channels) > kUsbAudioMaxChannels) {
         return;

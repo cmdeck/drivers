@@ -21,6 +21,7 @@ inline constexpr u32 kUsbAudioMaxChannels = 64u;
 inline constexpr usize kUsbAudioMaxRates = 16u;
 inline constexpr usize kUsbAudioMaxAltFormats = 24u;
 inline constexpr usize kUsbAudioMaxClocks = 8u;
+inline constexpr usize kUsbAudioMaxClockPins = 8u;
 inline constexpr usize kUsbAudioMaxFeatureUnits = 8u;
 inline constexpr usize kUsbAudioMaxStreamIfaces = 8u;
 inline constexpr usize kUsbAudioMaxTerminals = 16u;
@@ -73,8 +74,17 @@ struct UsbAudioTerminal {
     bool is_input = false;
     u16 terminal_type = 0u;
     u8 clock_id = 0u;
+    u8 clock_selector_id = 0u;
     u8 channels = 0u;
     u8 source_id = 0u;
+};
+
+struct UsbAudioClockSelector {
+    u8 id = 0u;
+    u8 controls = 0u;
+    bool writable = false;
+    StaticArray<u8, kUsbAudioMaxClockPins> pin_clock_ids{};
+    usize pin_count = 0u;
 };
 
 struct UsbAudioClockSource {
@@ -122,6 +132,7 @@ struct UsbAudioAltFormat {
     u8 fb_ep_interval = 1u;
     u16 fb_ep_mps = 0u;
     u8 clock_id = 0u;
+    u8 clock_selector_id = 0u;
     u8 terminal_link = 0u;
     bool ep_supports_pitch_or_freq_ctrl = false;
     u32 sample_rate_min = 0u;
@@ -166,6 +177,8 @@ struct UsbAudioTopology {
     usize terminal_count = 0u;
     StaticArray<UsbAudioClockSource, kUsbAudioMaxClocks> clocks{};
     usize clock_count = 0u;
+    StaticArray<UsbAudioClockSelector, kUsbAudioMaxClocks> clock_selectors{};
+    usize clock_selector_count = 0u;
     StaticArray<UsbAudioFeatureUnit, kUsbAudioMaxFeatureUnits> feature_units{};
     usize feature_unit_count = 0u;
     StaticArray<UsbAudioAltFormat, kUsbAudioMaxAltFormats> formats{};
@@ -197,6 +210,13 @@ struct UsbAudioTopology {
     [[nodiscard]] const UsbAudioClockSource* find_clock(u8 id) const noexcept {
         for (usize i = 0u; i < clock_count; ++i) {
             if (clocks[i].id == id) return &clocks[i];
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] const UsbAudioClockSelector* find_clock_selector(u8 id) const noexcept {
+        for (usize i = 0u; i < clock_selector_count; ++i) {
+            if (clock_selectors[i].id == id) return &clock_selectors[i];
         }
         return nullptr;
     }
@@ -433,6 +453,7 @@ private:
     };
 
     [[nodiscard]] Error query_uac2_clock_ranges() noexcept;
+    [[nodiscard]] Error select_uac2_clock_pin(u8 selector_id, u8& io_clock_id) noexcept;
     [[nodiscard]] Error unmute_feature_units() noexcept;
     [[nodiscard]] Error set_sample_rate(u32 sample_rate,
                                         const UsbAudioAltFormat* out_fmt,
@@ -485,8 +506,8 @@ void usb_audio_detach_bus() noexcept;
 [[nodiscard]] bool usb_audio_is_bus_attached() noexcept;
 void usb_audio_set_hotplug_listener(UsbAudioHotplugListener fn) noexcept;
 [[nodiscard]] usize usb_audio_device_count() noexcept;
-[[nodiscard]] UsbAudioDevice* usb_audio_device_at(usize index) noexcept;
-[[nodiscard]] UsbAudioDevice* usb_audio_find_device(StringRef device_id) noexcept;
+[[nodiscard]] keel::Arc<UsbAudioDevice> usb_audio_device_at(usize index) noexcept;
+[[nodiscard]] keel::Arc<UsbAudioDevice> usb_audio_find_device(StringRef device_id) noexcept;
 
 #endif // KEEL_FREESTANDING
 

@@ -7,6 +7,7 @@
 #include "keel/core.h"
 #include "keel/error.h"
 #include "keel/ref.h"
+#include "keel/smart_ptr.h"
 #include "keel/static_array.h"
 #include "keel/string.h"
 
@@ -27,7 +28,7 @@ public:
     UsbAudioDriverAdapter(const UsbAudioDriverAdapter&) = delete;
     UsbAudioDriverAdapter& operator=(const UsbAudioDriverAdapter&) = delete;
 
-    [[nodiscard]] Error init(UsbAudioDevice& dev) noexcept;
+    [[nodiscard]] Error init(keel::Arc<UsbAudioDevice> dev) noexcept;
     void shutdown() noexcept;
 
     [[nodiscard]] bool is_initialized() const noexcept { return m_initialized; }
@@ -49,7 +50,7 @@ public:
 
 private:
     IrqSpinLock m_lock{};
-    UsbAudioDevice* m_dev = nullptr;
+    keel::Arc<UsbAudioDevice> m_dev{};
     u32 m_sample_rate = 48000u;
     u32 m_out_ch = 0u;
     u32 m_in_ch = 0u;

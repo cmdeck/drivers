@@ -5,51 +5,38 @@ using namespace keel;
 
 #if defined(KEEL_FREESTANDING)
 
-Error UsbAudioDriverAdapter::init(UsbAudioDevice& dev) noexcept {
+Error UsbAudioDriverAdapter::init(Arc<UsbAudioDevice> dev) noexcept {
     shutdown();
-    if (!dev.is_initialized() || dev.max_output_channels() == 0u) {
+    if (!dev || !dev->is_initialized() || dev->max_output_channels() == 0u) {
         return Error{ErrorCode::NotSupported, 0};
     }
 
-    const u32 out_ch = (dev.max_output_channels() >= 2u) ? 2u : 1u;
-    const u32 in_ch = (dev.max_input_channels() >= 2u) ? 2u : dev.max_input_channels();
+    const u32 out_ch = (dev->max_output_channels() >= 2u) ? 2u : 1u;
+    const u32 in_ch = (dev->max_input_channels() >= 2u) ? 2u : dev->max_input_channels();
+
+    StaticArray<u32, kUsbAudioMaxRates> rates{};
+    const usize rate_count = dev->collect_sample_rates(rates.as_mut_ref());
     static constexpr u32 kPreferredRates[3] = {48000u, 44100u, 96000u};
 
-    bool opened = false;
-    u32 chosen_rate = 48000u;
-    u32 chosen_in = 0u;
-    for (u32 rate : kPreferredRates) {
-        UsbAudioStreamConfig cfg{};
-        cfg.sample_rate = rate;
-        cfg.output_channels = out_ch;
-        cfg.output_first_channel = 0u;
-        cfg.input_channels = in_ch;
-        cfg.input_first_channel = 0u;
-        cfg.prefer_high_precision = true;
-        if (dev.open_stream(cfg).is_ok()) {
-            opened = true;
-            chosen_rate = rate;
-            chosen_in = in_ch;
-            break;
-        }
-        if (in_ch > 0u) {
-            cfg.input_channels = 0u;
-            if (dev.open_stream(cfg).is_ok()) {
-                opened = true;
-                chosen_rate = rate;
-                chosen_in = 0u;
+    u32 chosen_rate = (rate_count > 0u) ? rates[0] : 48000u;
+    for (u32 pref : kPreferredRates) {
+        bool hit = false;
+        for (usize i = 0u; i < rate_count; ++i) {
+            if (rates[i] == pref) {
+                chosen_rate = pref;
+                hit = true;
                 break;
             }
         }
-    }
-    if (!opened) {
-        return Error{ErrorCode::NotSupported, 0};
+        if (hit) break;
     }
 
-    m_dev = &dev;
+    // Leave the USB Audio stream closed while idle so user/pro-audio streams
+    // (keel::audiodevice / numkit::audio) can open the device at arbitrary rates & channel counts.
+    m_dev = keel::move(dev);
     m_sample_rate = chosen_rate;
     m_out_ch = out_ch;
-    m_in_ch = chosen_in;
+    m_in_ch = in_ch;
     m_pb_head = 0u;
     m_pb_tail = 0u;
     m_pb_count = 0u;
@@ -63,10 +50,7 @@ Error UsbAudioDriverAdapter::init(UsbAudioDevice& dev) noexcept {
 
 void UsbAudioDriverAdapter::shutdown() noexcept {
     stop();
-    if (m_initialized && m_dev) {
-        m_dev->close_stream();
-    }
-    m_dev = nullptr;
+    m_dev.reset();
     m_out_ch = 0u;
     m_in_ch = 0u;
     m_pb_head = 0u;
@@ -79,24 +63,66 @@ void UsbAudioDriverAdapter::shutdown() noexcept {
 }
 
 Error UsbAudioDriverAdapter::start() noexcept {
-    IrqSpinLockGuard guard(m_lock);
-    if (!m_initialized || !m_dev) {
-        return Error{ErrorCode::InvalidArgument, 0};
+    Arc<UsbAudioDevice> dev{};
+    u32 rate = 48000u;
+    u32 out_ch = 0u;
+    u32 in_ch = 0u;
+    {
+        IrqSpinLockGuard guard(m_lock);
+        if (!m_initialized || !m_dev) {
+            return Error{ErrorCode::InvalidArgument, 0};
+        }
+        if (m_running) return Error::ok();
+        dev = m_dev;
+        rate = m_sample_rate;
+        out_ch = m_out_ch;
+        in_ch = m_in_ch;
     }
-    if (m_running) return Error::ok();
-    const Error e = m_dev->start_stream();
-    if (e.is_ok()) {
+
+    UsbAudioStreamConfig cfg{};
+    cfg.sample_rate = rate;
+    cfg.output_channels = out_ch;
+    cfg.output_first_channel = 0u;
+    cfg.input_channels = in_ch;
+    cfg.input_first_channel = 0u;
+    cfg.prefer_high_precision = true;
+
+    Error open_err = dev->open_stream(cfg);
+    u32 active_in = in_ch;
+    if (open_err.is_err() && in_ch > 0u) {
+        cfg.input_channels = 0u;
+        open_err = dev->open_stream(cfg);
+        active_in = 0u;
+    }
+    if (open_err.is_err()) {
+        return open_err;
+    }
+
+    const Error start_err = dev->start_stream();
+    if (start_err.is_err()) {
+        dev->close_stream();
+        return start_err;
+    }
+
+    {
+        IrqSpinLockGuard guard(m_lock);
+        m_in_ch = active_in;
         m_running = true;
     }
-    return e;
+    return Error::ok();
 }
 
 void UsbAudioDriverAdapter::stop() noexcept {
-    IrqSpinLockGuard guard(m_lock);
-    if (m_running && m_dev) {
-        m_dev->stop_stream();
+    Arc<UsbAudioDevice> dev{};
+    {
+        IrqSpinLockGuard guard(m_lock);
+        if (!m_running) return;
+        m_running = false;
+        dev = m_dev;
     }
-    m_running = false;
+    if (dev) {
+        dev->close_stream();
+    }
 }
 
 usize UsbAudioDriverAdapter::write_playback_f32(ArrayRef<f32> interleaved_samples) noexcept {

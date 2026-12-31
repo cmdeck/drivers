@@ -1,6 +1,7 @@
 #include "cmdeck/drivers/nic_drivers.h"
 #include "cmdeck/drivers/ps2_kbd.h"
 #include "cmdeck/drivers/usb.h"
+#include "cmdeck/drivers/usb_audio.h"
 #include "cmdeck/drivers/usb_msc.h"
 #include "keel/array.h"
 #include "keel/core.h"
@@ -386,6 +387,65 @@ keel::i32 main() {
         st.check((rx_ring[0].opts1 & 0x3FFFu) == 12288u && (rx_ring[0].opts1 & (1u << 31)) != 0u,
                  "r8125.slot_rearmed_12288");
         r8125.shutdown();
+    }
+
+    // 9. UAC 2.0 topology parser: Clock Selector (0x0B) programmable Clock Source resolution & MOTU M4 profile.
+    {
+        const u8 uac2_cfg[] = {
+            // Configuration descriptor (total length = 128 bytes, 2 interfaces)
+            9u, 0x02u, 128u, 0u, 2u, 1u, 0u, 0x80u, 250u,
+            // Interface 0, Alt 0: AudioControl (UAC 2.0 protocol = 0x20)
+            9u, 0x04u, 0u, 0u, 0u, 0x01u, 0x01u, 0x20u, 0u,
+            // CS_INTERFACE AC_HEADER (bcdADC = 0x0200, wTotalLength = 53)
+            9u, 0x24u, 0x01u, 0x00u, 0x02u, 0x08u, 53u, 0u, 0u,
+            // CLOCK_SOURCE #10 (external read-only clock: bmControls = 0x01 -> no write freq control)
+            8u, 0x24u, 0x0Au, 10u, 0x00u, 0x01u, 0u, 0u,
+            // CLOCK_SOURCE #11 (internal programmable crystal: bmControls = 0x03 -> RW freq control)
+            8u, 0x24u, 0x0Au, 11u, 0x01u, 0x03u, 0u, 0u,
+            // CLOCK_SELECTOR #20 (2 pins: pin1=#10, pin2=#11, bmControls = 0x03 writable)
+            9u, 0x24u, 0x0Bu, 20u, 2u, 10u, 11u, 0x03u, 0u,
+            // INPUT_TERMINAL #1 (USB streaming, bCSourceID = 20 -> Clock Selector, 4 channels)
+            17u, 0x24u, 0x02u, 1u, 0x01u, 0x01u, 0u, 20u, 4u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+            // OUTPUT_TERMINAL #2 (Speaker, bSourceID = 1, bCSourceID = 20)
+            12u, 0x24u, 0x03u, 2u, 0x01u, 0x03u, 0u, 1u, 20u, 0u, 0u, 0u,
+            // Interface 1, Alt 0: AudioStreaming zero-bandwidth
+            9u, 0x04u, 1u, 0u, 0u, 0x01u, 0x02u, 0x20u, 0u,
+            // Interface 1, Alt 1: AudioStreaming 4ch 24-in-32-bit Async OUT
+            9u, 0x04u, 1u, 1u, 1u, 0x01u, 0x02u, 0x20u, 0u,
+            // AS_GENERAL (bTerminalLink = 1, PCM Type I, 4 channels)
+            16u, 0x24u, 0x01u, 1u, 0u, 0x01u, 0x01u, 0u, 0u, 0u, 4u, 0u, 0u, 0u, 0u, 0u,
+            // FORMAT_TYPE I (subslot = 4 bytes, 24-bit resolution)
+            6u, 0x24u, 0x02u, 0x01u, 4u, 24u,
+            // Endpoint 0x01 Isoch Async OUT, MPS = 192, bInterval = 1
+            7u, 0x05u, 0x01u, 0x05u, 192u, 0u, 1u,
+        };
+        auto parsed_cfg = parse_usb_configuration(ByteRef(uac2_cfg, sizeof(uac2_cfg)));
+        st.check(parsed_cfg.is_ok(), "uac2.parse_usb_cfg");
+        if (parsed_cfg.is_ok()) {
+            UsbDeviceRecord rec{};
+            rec.speed = UsbSpeed::High;
+            rec.dev_desc.vendor_id = 0x07FDu;  // MOTU
+            rec.dev_desc.product_id = 0x000Bu; // MOTU M4 Gen2
+            rec.active_config = parsed_cfg.value();
+            rec.raw_config_bytes.resize(sizeof(uac2_cfg));
+            mem_copy(rec.raw_config_bytes.data(), uac2_cfg, sizeof(uac2_cfg));
+
+            auto topo_r = parse_usb_audio_topology(rec);
+            st.check(topo_r.is_ok(), "uac2.parse_topology_ok");
+            if (topo_r.is_ok()) {
+                const UsbAudioTopology& topo = topo_r.value();
+                st.check(topo.clock_selector_count == 1u && topo.clock_selectors[0].id == 20u &&
+                         topo.clock_selectors[0].writable && topo.clock_selectors[0].pin_count == 2u,
+                         "uac2.clock_selector_parsed");
+                // Must prefer programmable Clock Source #11 over read-only pin #10, and record selector #20!
+                st.check(topo.format_count == 1u &&
+                         topo.formats[0].clock_id == 11u &&
+                         topo.formats[0].clock_selector_id == 20u &&
+                         topo.formats[0].supports_rate(48000u) &&
+                         !topo.formats[0].supports_rate(8192u),
+                         "uac2.clock_selector_prefers_programmable_and_strict_rates");
+            }
+        }
     }
 
     keel::println("cmdeck test_drivers_host: passed={} failed={}", st.passed, st.failed);

@@ -54,6 +54,7 @@ set(CMDECK_DRIVERS_BOOT_SOURCES
 set(CMDECK_DRIVERS_EXTRA_SOURCES
     src/audio/hda_codec_registry.cpp
     src/audio/hda_controller.cpp
+    src/audio/keel_audiodevice_pal.cpp
     src/audio/usb_audio_adapter.cpp
     src/audio/codecs/hda_codec_generic.cpp
     src/audio/codecs/hda_codec_realtek_alc.cpp
@@ -88,6 +89,13 @@ target_link_libraries(cmdeck_drivers PUBLIC cmdeck::kernel)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Generic" OR CMDECK_KERNEL_FREESTANDING)
     target_compile_options(cmdeck_drivers PRIVATE -Wall -Wextra)
+    if(DEFINED KEEL_AUDIODEVICE_ROOT_DIR AND EXISTS "${KEEL_AUDIODEVICE_ROOT_DIR}/src/audiodevice_internal.h")
+        target_include_directories(cmdeck_drivers PRIVATE
+            "${KEEL_AUDIODEVICE_ROOT_DIR}/include"
+            "${KEEL_AUDIODEVICE_ROOT_DIR}/src"
+        )
+        target_compile_definitions(cmdeck_drivers PRIVATE CMDECK_DRIVERS_HAS_KEEL_AUDIODEVICE=1)
+    endif()
     if(CMDECK_DRIVERS_BUILD_DRVS)
         set(_CMDECK_LLD_HINTS
             "C:/Program Files/LLVM/bin"

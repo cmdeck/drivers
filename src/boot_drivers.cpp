@@ -300,6 +300,9 @@ HotplugSummary hotplug_poll_trampoline(void* ctx, PageBitmapAllocator& pages) no
         if (s.added > 0u) rt->attach_hid_for_slot(pages, rt->xhci_slots[i]);
         if (s.added > 0u || s.removed > 0u) {
             total_new_msc += rt->attach_msc_for_slot(rt->xhci_slots[i]);
+            if (usb_audio_is_bus_attached()) {
+                keel::discard(usb_audio_sync_bus(pages, rt->xhci_slots[i].bus));
+            }
         }
     }
     if (total_new_msc > 0u && rt->dm) {
@@ -854,10 +857,10 @@ CMDECK_ABI i32 probe_audio(const CmdeckKernelApi* api) noexcept {
         }
         const usize ucount = usb_audio_device_count();
         for (usize i = 0u; i < ucount; ++i) {
-            UsbAudioDevice* udev = usb_audio_device_at(i);
+            keel::Arc<UsbAudioDevice> udev = usb_audio_device_at(i);
             if (!udev || udev->max_output_channels() == 0u) continue;
             auto adapter = make_unique<UsbAudioDriverAdapter>();
-            if (adapter && adapter->init(*udev).is_ok()) {
+            if (adapter && adapter->init(keel::move(udev)).is_ok()) {
                 const StringRef cname = adapter->codec_name();
                 keel::println("[CMDECK] Audio: usb-audio device={}", cname);
                 dm->register_audio_driver(keel::move(adapter), cname);

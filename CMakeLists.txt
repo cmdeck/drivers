@@ -66,6 +66,8 @@ set(CMDECK_DRIVERS_EXTRA_SOURCES
     src/video/intel/intel_gles3.cpp
     src/video/amd/amd_ip_discovery.cpp
     src/video/amd/amd_display.cpp
+    src/video/nvidia/nvidia_chip.cpp
+    src/video/nvidia/nvidia_display.cpp
     src/video/rpi/vc_mailbox.cpp
     src/video/rpi/bcm_hvs_display.cpp
     src/video/rpi/v3d_mmu_cle.cpp

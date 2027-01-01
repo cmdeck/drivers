@@ -8,6 +8,7 @@
 #include "cmdeck/drivers/i2c_hid.h"
 #include "cmdeck/drivers/intel_gpu.h"
 #include "cmdeck/drivers/nic_drivers.h"
+#include "cmdeck/drivers/nvidia_display.h"
 #include "cmdeck/drivers/nvme.h"
 #include "cmdeck/drivers/ps2_kbd.h"
 #include "cmdeck/drivers/rockchip_mali_gpu.h"
@@ -81,6 +82,7 @@ struct BootDriverRuntime final : public KeyboardSource, public PointerSource {
     UniquePtr<IntelGpuDevice> intel_gpu{};
     UniquePtr<IntelGlEs3Context> intel_ctx{};
     UniquePtr<AmdDisplayDevice> amd_gpu{};
+    UniquePtr<NvidiaDisplayDevice> nvidia_gpu{};
     UniquePtr<VcMailbox> rpi_mbox{};
     UniquePtr<RpiHvsDisplayDevice> rpi_hvs{};
     UniquePtr<V3dDevice> rpi_v3d{};
@@ -721,6 +723,8 @@ CMDECK_ABI i32 probe_native_gpu(const CmdeckKernelApi* api) noexcept {
                             (cmd.find("display=intel") != kInvalidIndex);
     const bool want_amd = (cmd.find("display=native") != kInvalidIndex) ||
                           (cmd.find("display=amd") != kInvalidIndex);
+    const bool want_nvidia = (cmd.find("display=native") != kInvalidIndex) ||
+                             (cmd.find("display=nvidia") != kInvalidIndex);
     if (want_intel && dm->is_pcie_ready()) {
         const auto devs = dm->pcie_bus().devices();
         for (usize i = 0u; i < devs.size(); ++i) {
@@ -771,6 +775,38 @@ CMDECK_ABI i32 probe_native_gpu(const CmdeckKernelApi* api) noexcept {
                 dm->register_display_driver(ag.get(), ag->backend_name());
                 keel::println("[CMDECK] AMD Display: {}", ag->backend_name());
                 rt.amd_gpu = keel::move(ag);
+                return 0;
+            }
+        }
+    }
+    if (want_nvidia && dm->is_pcie_ready()) {
+        const auto devs = dm->pcie_bus().devices();
+        for (usize i = 0u; i < devs.size(); ++i) {
+            const PcieDeviceInfo& pd = devs[i];
+            if (pd.class_code != 0x03u || pd.vendor_id != kNvidiaPciVendorId) continue;
+            auto ng = make_unique<NvidiaDisplayDevice>();
+            if (!ng) break;
+            NvidiaDisplayInitOptions nopts{};
+            if (dm->has_framebuffer()) {
+                const auto& bfb = dm->framebuffer_info();
+                nopts.pref_width = bfb.width;
+                nopts.pref_height = bfb.height;
+                nopts.pref_pitch_bytes = bfb.pitch_bytes;
+                nopts.boot_fb_phys = bfb.phys_base;
+                nopts.pref_dpi = bfb.dpi_hint;
+            }
+            if (ov.dpi != 0u) {
+                nopts.pref_dpi = ov.dpi;
+            }
+            nopts.scanout_buffers = 2u;
+            if (ng->init_pci(*dm->pages(), dm->pcie_bus(), pd, nopts).is_ok()) {
+                dm->register_display_driver(ng.get(), ng->backend_name());
+                keel::println("[CMDECK] NVIDIA Display: {} (head={} wndw={} iso={})",
+                              ng->backend_name(),
+                              ng->active_head(),
+                              ng->active_window(),
+                              ng->using_vram_iso() ? "vram-bar1" : "host-dma");
+                rt.nvidia_gpu = keel::move(ng);
                 return 0;
             }
         }
@@ -912,6 +948,7 @@ CMDECK_ABI void remove_boot_rt(const CmdeckKernelApi*) noexcept {
     if (rt.rpi_v3d) { rt.rpi_v3d->shutdown(); rt.rpi_v3d.reset(); }
     if (rt.rpi_hvs) { rt.rpi_hvs->shutdown(); rt.rpi_hvs.reset(); }
     if (rt.rpi_mbox) { rt.rpi_mbox->shutdown(); rt.rpi_mbox.reset(); }
+    if (rt.nvidia_gpu) { rt.nvidia_gpu->shutdown(); rt.nvidia_gpu.reset(); }
     if (rt.amd_gpu) { rt.amd_gpu->shutdown(); rt.amd_gpu.reset(); }
     if (rt.intel_gpu) { rt.intel_gpu->shutdown(); rt.intel_gpu.reset(); }
     rt.vgpu.shutdown();

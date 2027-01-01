@@ -10,6 +10,7 @@ namespace {
     const u16 device = as<u16>(vendor_device_id & 0xFFFFu);
     if (vendor == 0x8086u && (device & 0xFF00u) == 0x2800u) return true; // Intel HDMI/DP
     if (vendor == 0x1002u && device == 0xAA01u) return true;            // AMD HDMI/DP
+    if (vendor == 0x10DEu) return true;                                  // NVIDIA HDMI/DP
     return false;
 }
 

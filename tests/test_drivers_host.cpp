@@ -1,4 +1,6 @@
+#include "cmdeck/drivers/hda_codec.h"
 #include "cmdeck/drivers/nic_drivers.h"
+#include "cmdeck/drivers/nvidia_display.h"
 #include "cmdeck/drivers/ps2_kbd.h"
 #include "cmdeck/drivers/usb.h"
 #include "cmdeck/drivers/usb_audio.h"
@@ -446,6 +448,271 @@ keel::i32 main() {
                          "uac2.clock_selector_prefers_programmable_and_strict_rates");
             }
         }
+    }
+
+    // 10. NVIDIA HDMI/DP HDA codec profile (0x10DE) vs Realtek ALC & Intel/AMD HDMI.
+    {
+        const auto& nv_hdmi = select_hda_codec_profile(0x10DE009Fu); // NVIDIA GA102/AD102 HDMI/DP Audio
+        const auto& amd_hdmi = select_hda_codec_profile(0x1002AA01u);
+        const auto& alc = select_hda_codec_profile(0x10EC0897u);
+        st.check(nv_hdmi.name == "hda-hdmi" && amd_hdmi.name == "hda-hdmi", "hda.nvidia_matched_as_hdmi");
+        st.check(alc.name != "hda-hdmi", "hda.realtek_not_hdmi");
+    }
+
+    // 11. NVIDIA Turing / Ampere / Ada chip & VRAM classification + NVDisplay takeover, flip, VSync, and 64x64 cursor.
+    {
+        // PMC_BOOT_0 decoding & datacenter compute-only exclusion
+        const auto boot_tu106 = parse_nvidia_pmc_boot0((0x166u << 20) | 0xA1u);
+        const auto boot_ga104 = parse_nvidia_pmc_boot0((0x174u << 20) | 0xA1u);
+        const auto boot_ad102 = parse_nvidia_pmc_boot0((0x192u << 20) | 0xA1u);
+        const auto boot_ga100 = parse_nvidia_pmc_boot0((0x170u << 20) | 0xA1u);
+        st.check(boot_tu106.has_value() && boot_tu106.value().arch == NvidiaArch::Turing &&
+                 boot_tu106.value().core_class == 0xC57Du && boot_tu106.value().window_class == 0xC57Eu &&
+                 boot_tu106.value().firmware_dir == "tu106",
+                 "nv.boot0_tu106");
+        st.check(boot_ga104.has_value() && boot_ga104.value().arch == NvidiaArch::Ampere &&
+                 boot_ga104.value().core_class == 0xC67Du && boot_ga104.value().window_class == 0xC67Eu,
+                 "nv.boot0_ga104");
+        st.check(boot_ad102.has_value() && boot_ad102.value().arch == NvidiaArch::Ada &&
+                 boot_ad102.value().core_class == 0xC77Du && boot_ad102.value().window_class == 0xC67Eu,
+                 "nv.boot0_ad102");
+        st.check(!boot_ga100.has_value() && !parse_nvidia_pmc_boot0(0u).has_value(),
+                 "nv.boot0_rejects_headless_ga100");
+
+        // PCI ID classification across GTX 16, RTX 20, RTX 30, RTX 40
+        st.check(classify_nvidia_gpu_pci_id(0x10DEu, 0x21C4u).has_value(), "nv.pci_gtx1660s");
+        st.check(classify_nvidia_gpu_pci_id(0x10DEu, 0x1F08u).has_value(), "nv.pci_rtx2060");
+        st.check(classify_nvidia_gpu_pci_id(0x10DEu, 0x2484u).has_value(), "nv.pci_rtx3070");
+        st.check(classify_nvidia_gpu_pci_id(0x10DEu, 0x2684u).has_value(), "nv.pci_rtx4090");
+        st.check(!classify_nvidia_gpu_pci_id(0x10DEu, 0x20B0u).has_value(), "nv.pci_rejects_a100");
+        st.check(!classify_nvidia_gpu_pci_id(0x8086u, 0x2684u).has_value(), "nv.pci_rejects_wrong_vendor");
+
+        class FakeNvidiaBar0 final : public GpuMmioIo {
+        public:
+            FakeNvidiaBar0() noexcept { m_regs.resize(0xC00000u, u8{0}); } // 12 MiB covers 0xB80F40 BAR1_BLOCK
+
+            [[nodiscard]] u32 read32(usize offset) const noexcept override {
+                if (offset + 4u > m_regs.size()) return 0u;
+                u32 v = 0u;
+                mem_copy(&v, m_regs.data() + offset, sizeof(v));
+                return v;
+            }
+
+            void write32(usize offset, u32 value) noexcept override {
+                if (offset + 4u > m_regs.size()) return;
+                ++write_seq;
+                // Simulate VBIOS display ownership release at 0x6254E8 when bit 0 is cleared
+                if (offset == 0x6254E8u && (value & 1u) == 0u) {
+                    value &= ~0x02u;
+                }
+                // Simulate BAR1 flush (0x070000) completing immediately (bit 1 cleared)
+                if (offset == 0x070000u && (value & 1u) != 0u) {
+                    ++bar1_flushes;
+                    value &= ~0x02u;
+                }
+                // Simulate W1C on NVDisplay exception status registers (0x61184C, 0x611850, 0x611854)
+                if (offset == 0x61184Cu || offset == 0x611850u || offset == 0x611854u) {
+                    u32 cur = 0u;
+                    mem_copy(&cur, m_regs.data() + offset, sizeof(cur));
+                    value = cur & ~value;
+                    mem_copy(m_regs.data() + offset, &value, sizeof(value));
+                    return;
+                }
+                if (offset == 0x680000u && value > 0u) {
+                    if (first_core_put_seq == 0u) first_core_put_seq = write_seq;
+                    // Auto-advance Core GET (0x680004) to match PUT
+                    mem_copy(m_regs.data() + 0x680004u, &value, sizeof(value));
+                }
+                if (offset == 0x693000u && value > 0u) {
+                    if (first_wndw3_put_seq == 0u) first_wndw3_put_seq = write_seq;
+                    mem_copy(m_regs.data() + 0x693004u, &value, sizeof(value));
+                }
+                if (offset == 0x695000u && value > 0u) {
+                    ++sec_wndw5_kicks;
+                    mem_copy(m_regs.data() + 0x695004u, &value, sizeof(value));
+                }
+                mem_copy(m_regs.data() + offset, &value, sizeof(value));
+            }
+
+            [[nodiscard]] u16 read16(usize offset) const noexcept override {
+                if (offset + 2u > m_regs.size()) return 0u;
+                u16 v = 0u;
+                mem_copy(&v, m_regs.data() + offset, sizeof(v));
+                return v;
+            }
+            void write16(usize offset, u16 value) noexcept override {
+                if (offset + 2u > m_regs.size()) return;
+                mem_copy(m_regs.data() + offset, &value, sizeof(value));
+            }
+            [[nodiscard]] u8 read8(usize offset) const noexcept override {
+                return (offset < m_regs.size()) ? m_regs[offset] : 0u;
+            }
+            void write8(usize offset, u8 value) noexcept override {
+                if (offset < m_regs.size()) m_regs[offset] = value;
+            }
+            void udelay(u32) const noexcept override {}
+            [[nodiscard]] usize window_size() const noexcept override { return m_regs.size(); }
+
+            void seed_raw32(usize offset, u32 value) noexcept {
+                if (offset + 4u <= m_regs.size()) {
+                    mem_copy(m_regs.data() + offset, &value, sizeof(value));
+                }
+            }
+
+            u32 bar1_flushes = 0u;
+            u32 write_seq = 0u;
+            u32 first_core_put_seq = 0u;
+            u32 first_wndw3_put_seq = 0u;
+            u32 sec_wndw5_kicks = 0u;
+
+        private:
+            Array<u8> m_regs{};
+        };
+
+        FakeNvidiaBar0 nv_mmio{};
+        // 1) Secondary headless/Optimus dGPU with no active head must return NotFound when require_active_head=true.
+        nv_mmio.write32(0x000000u, (0x192u << 20) | 0xA1u); // AD102
+        nv_mmio.write32(0x1183A4u, 24576u);                 // 24 GiB VRAM
+        st.check(query_nvidia_vram_bytes(nv_mmio, NvidiaArch::Ada) == (24576ULL << 20), "nv.vram_24gib_ada");
+        {
+            NvidiaDisplayDevice headless{};
+            NvidiaDisplayInitOptions hopts{};
+            hopts.require_active_head = true;
+            st.check(headless.init_mmio(pool.alloc, nv_mmio, {}, 0u, 0x2684u, hopts).code == ErrorCode::NotFound,
+                     "nv.headless_optimus_dgpu_skipped");
+        }
+
+        // 2) Pre-seed UEFI GOP state on Head 1, SOR 1, Window 3 at 1920x1080 (pitch 7680) + BAR1 Visible VRAM,
+        //    plus a stale secondary UEFI splash Window 5 also armed on Head 1 that must be detached & quiesced.
+        nv_mmio.write32(0x610060u, 0x00000F0Fu); // 4 heads, 4 SORs
+        nv_mmio.write32(0x610064u, 0x000000FFu); // 8 windows
+        nv_mmio.write32(0x6254E8u, 0x00000003u); // VBIOS owns display initially
+        nv_mmio.write32(0x610630u, 0x000B0000u); // Core channel idle state
+        nv_mmio.write32(0x610664u + 3u * 4u, 0x00040000u); // Window 3 idle state
+        nv_mmio.write32(0x610664u + 5u * 4u, 0x00040000u); // Window 5 idle state
+        nv_mmio.write32(0x611800u + 1u * 4u, 0x04u);       // Head 1 VBLANK latch ready for Core commit
+        nv_mmio.write32(0x688300u + 1u * 0x20u, (1u << 1) | (8u << 8)); // SOR1 owned by HEAD1 (DP_A)
+        nv_mmio.write32(0x68A04Cu + 1u * 0x400u, (1080u << 16) | 1920u); // HEAD1 armed viewport 1920x1080
+        nv_mmio.write32(0x689000u + 3u * 0x80u, 1u);                     // WINDOW3 owned by HEAD1 (primary)
+        nv_mmio.write32(0x690A24u + 3u * 0x1000u, (1080u << 16) | 1920u);
+        nv_mmio.write32(0x690A30u + 3u * 0x1000u, 7680u >> 6);           // 120 * 64B = 7680
+        nv_mmio.write32(0x690A40u + 3u * 0x1000u, 0xCAFE0001u);          // Armed UEFI ISO handle
+        nv_mmio.write32(0x690A60u + 3u * 0x1000u, 0x00200000u >> 8);     // Boot FB at +2 MiB in VRAM
+        nv_mmio.write32(0x689000u + 5u * 0x80u, 1u);                     // WINDOW5 secondary UEFI splash on HEAD1
+        nv_mmio.write32(0x690A40u + 5u * 0x1000u, 0xCAFE0002u);          // Armed secondary ISO handle -> must detach!
+        nv_mmio.write32(0x61C080u + 1u * 0x800u, 1000u);                 // SOR1 eDP PWM period = 1000
+
+        Array<u8> fake_bar1{};
+        fake_bar1.resize(32u * 1024u * 1024u, u8{0}); // 32 MiB BAR1 slice
+        constexpr u64 kFakeBar1Phys = 0xE0000000ULL;
+
+        NvidiaDisplayDevice nv{};
+        NvidiaDisplayInitOptions nopts{};
+        nopts.require_active_head = true;
+        nopts.boot_fb_phys = kFakeBar1Phys + 0x00200000ULL;
+        nopts.scanout_buffers = 2u;
+        st.check(nv.init_mmio(pool.alloc,
+                              nv_mmio,
+                              MutByteRef(fake_bar1.data(), fake_bar1.size()),
+                              kFakeBar1Phys,
+                              0x2684u,
+                              nopts)
+                     .is_ok(),
+                 "nv.ada_init_ok");
+        st.check(nv.backend_kind() == GpuBackendKind::Nvidia, "nv.backend_kind_nvidia");
+        st.check(nv.active_head() == 1u && nv.active_window() == 3u && nv.active_sor() == 1u,
+                 "nv.discovered_head1_wndw3_sor1");
+        st.check(nv.display_width() == 1920u && nv.display_height() == 1080u &&
+                 nv.display_fb_info().pitch_bytes == 7680u,
+                 "nv.resolution_1920x1080_pitch_7680");
+        st.check(nv.using_vram_iso() && nv.scanout_count() == 2u && nv.scanout_gpu_addr(0) == 0u,
+                 "nv.vram_iso_double_buffered");
+        st.check((nv.inst_mem_phys() & 0xFFFFULL) == 0u &&
+                 nv_mmio.read32(0x610010u) == 0x0Bu &&
+                 nv_mmio.read32(0x610014u) == as<u32>(nv.inst_mem_phys() >> 16),
+                 "nv.inst_mem_64k_aligned_bound");
+        st.check((nv_mmio.read32(0x6254E8u) & 0x02u) == 0u &&
+                 (nv_mmio.read32(0x610078u) & 0x01u) != 0u,
+                 "nv.vbios_claimed_and_sw_caps_locked");
+        st.check(nv_mmio.read32(0x6104E0u) == 0x13u &&
+                 nv_mmio.read32(0x6104E0u + 4u * 4u) == 0x13u &&
+                 nv_mmio.read32(0x6104E0u + 74u * 4u) == 0x01u,
+                 "nv.core_wndw3_curs1_channels_started");
+        st.check(nv_mmio.first_core_put_seq > 0u &&
+                 nv_mmio.first_core_put_seq < nv_mmio.first_wndw3_put_seq,
+                 "nv.core_committed_strictly_before_window_kick");
+        st.check(nv_mmio.sec_wndw5_kicks == 1u &&
+                 (nv_mmio.read32(0x6104E0u + 6u * 4u) & 0x03u) == 0u,
+                 "nv.secondary_uefi_splash_wndw5_detached_and_quiesced");
+
+        // Test atomic page flip to buffer 1 (with VBlank latch set on Head 1)
+        nv_mmio.write32(0x611800u + 1u * 4u, 0x04u); // Head 1 VBLANK pending
+        const u32 put_before_flip = nv_mmio.read32(0x690000u + 3u * 0x1000u);
+        const u32 flushes_before = nv_mmio.bar1_flushes;
+        st.check(nv.flip_scanout(1u, true).is_ok() && nv.active_scanout_index() == 1u,
+                 "nv.flip_scanout_buf1_ok");
+        st.check(nv_mmio.read32(0x690000u + 3u * 0x1000u) > put_before_flip &&
+                 nv_mmio.bar1_flushes > flushes_before,
+                 "nv.flip_kicked_wndw3_put_and_flushed_bar1");
+
+        // Test 64x64 hardware cursor upload & PIO movement on Head 1 (Cursor chid = 74 -> user 0x6D9000)
+        StaticArray<u32, 64u * 64u> cur_px{};
+        cur_px[0] = 0xFF112233u;
+        const u32 core_put_before_cur = nv_mmio.read32(0x680000u);
+        nv.display_set_cursor_image(cur_px.data(), 4u, 7u, 320u, 240u, true);
+        st.check(nv_mmio.read32(0x680000u) > core_put_before_cur, "nv.cursor_committed_on_core");
+        st.check(nv_mmio.read32(0x690000u + 73u * 0x1000u + 0x0208u) == ((240u << 16) | 320u) &&
+                 nv_mmio.read32(0x690000u + 73u * 0x1000u + 0x0200u) == 1u,
+                 "nv.cursor_pio_positioned_320_240");
+
+        const u32 core_put_after_cur = nv_mmio.read32(0x680000u);
+        nv.display_move_cursor(500u, 600u, true);
+        st.check(nv_mmio.read32(0x680000u) == core_put_after_cur &&
+                 nv_mmio.read32(0x690000u + 73u * 0x1000u + 0x0208u) == ((600u << 16) | 500u),
+                 "nv.cursor_fast_pio_move_without_core_push");
+
+        // Test SOR1 backlight PWM control
+        st.check(nv.display_set_backlight_percent(50u).is_ok() &&
+                 nv.display_backlight_percent() == 50u &&
+                 nv_mmio.read32(0x61C084u + 1u * 0x800u) == (0x80000000u | 500u),
+                 "nv.sor1_backlight_pwm_50pct");
+
+        // Inject a Window 3 channel exception latch and verify flip acknowledges FE_EXCEPT + W1C
+        nv_mmio.seed_raw32(0x61184Cu, 1u << 3);
+        st.check(nv.flip_scanout(0u, false).is_ok() &&
+                 nv.channel_exception_count() == 1u &&
+                 nv_mmio.read32(0x61184Cu) == 0u &&
+                 nv_mmio.read32(0x611020u + 4u * 12u) == 0x90000000u,
+                 "nv.fe_except_acknowledged_and_cleared");
+        nv.shutdown();
+
+        // 3) Verify Virtual BAR1 VMM guard (0xB80F40 bit 31 = 1): even when a 32 MiB BAR1 slice is provided,
+        //    driver must detect UEFI Virtual BAR1 VMM and automatically switch to Coherent Host DMA ISO!
+        nv_mmio.write32(0xB80F40u, 0x80012345u); // BAR1 Virtual VMM active!
+        nv_mmio.write32(0x690A40u + 5u * 0x1000u, 0u);
+        nv_mmio.write32(0x611800u + 1u * 4u, 0x04u);
+        st.check(nv.init_mmio(pool.alloc,
+                              nv_mmio,
+                              MutByteRef(fake_bar1.data(), fake_bar1.size()),
+                              kFakeBar1Phys,
+                              0x2684u,
+                              nopts)
+                     .is_ok(),
+                 "nv.virtual_bar1_vmm_init_ok");
+        st.check(nv.bar1_virtual_vmm_detected() && !nv.using_vram_iso(),
+                 "nv.virtual_bar1_vmm_forces_safe_host_dma_iso");
+        nv.shutdown();
+
+        // 4) Verify Turing (TU106) VRAM query (8 GiB via 0x100CE0) & Host-DMA fallback when BAR1 is unmapped.
+        nv_mmio.write32(0xB80F40u, 0u);
+        nv_mmio.write32(0x000000u, (0x166u << 20) | 0xA1u); // TU106
+        nv_mmio.write32(0x100CE0u, (8u << 4) | 10u);        // lmag=8, lsca=10 -> 8 << 30 = 8 GiB
+        nv_mmio.write32(0x611800u + 1u * 4u, 0x04u);
+        st.check(query_nvidia_vram_bytes(nv_mmio, NvidiaArch::Turing) == (8ULL << 30), "nv.vram_8gib_turing");
+        st.check(nv.init_mmio(pool.alloc, nv_mmio, {}, 0u, 0x1F02u, nopts).is_ok() &&
+                 !nv.using_vram_iso() && nv.chip_info().arch == NvidiaArch::Turing,
+                 "nv.turing_host_dma_fallback_ok");
+        nv.shutdown();
     }
 
     keel::println("cmdeck test_drivers_host: passed={} failed={}", st.passed, st.failed);

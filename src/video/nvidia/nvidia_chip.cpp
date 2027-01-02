@@ -5,8 +5,34 @@ using namespace keel;
 
 namespace {
 
-constexpr usize kRegTuringFbRamCfg = 0x100CE0u; // GP102/TU102 vidmem size encoding
-constexpr usize kRegAmpereFbSizeMib = 0x1183A4u; // GA102/AD102 vidmem size in MiB
+constexpr usize kRegTuringFbRamCfg = 0x100CE0u;  // GP102/TU102 vidmem size encoding
+constexpr usize kRegAmpereFbSizeMib = 0x1183A4u; // GA102/AD102/GB202 vidmem size in MiB
+
+[[nodiscard]] constexpr u32 nominal_sms_for_chipset(u16 chipset) noexcept {
+    switch (chipset) {
+        case 0x162u: return 68u;  // TU102
+        case 0x164u: return 48u;  // TU104
+        case 0x166u: return 36u;  // TU106
+        case 0x167u: return 16u;  // TU117
+        case 0x168u: return 24u;  // TU116
+        case 0x172u: return 82u;  // GA102
+        case 0x173u: return 60u;  // GA103
+        case 0x174u: return 48u;  // GA104
+        case 0x176u: return 30u;  // GA106
+        case 0x177u: return 20u;  // GA107
+        case 0x192u: return 128u; // AD102
+        case 0x193u: return 80u;  // AD103
+        case 0x194u: return 60u;  // AD104
+        case 0x196u: return 36u;  // AD106
+        case 0x197u: return 24u;  // AD107
+        case 0x1B2u: return 170u; // GB202
+        case 0x1B3u: return 84u;  // GB203 (RTX 5080 / RTX 5080 Laptop: 60..84 SMs)
+        case 0x1B5u: return 50u;  // GB205
+        case 0x1B6u: return 36u;  // GB206
+        case 0x1B7u: return 20u;  // GB207
+        default: return 32u;
+    }
+}
 
 [[nodiscard]] constexpr NvidiaChipInfo make_chip_info(NvidiaArch arch,
                                                       u16 chipset,
@@ -17,6 +43,7 @@ constexpr usize kRegAmpereFbSizeMib = 0x1183A4u; // GA102/AD102 vidmem size in M
     info.arch = arch;
     info.chipset = chipset;
     info.revision = revision;
+    info.default_sms = nominal_sms_for_chipset(chipset);
     info.needs_gsp_for_3d = true;
     info.firmware_dir = fw_dir;
     info.name = name;
@@ -25,16 +52,37 @@ constexpr usize kRegAmpereFbSizeMib = 0x1183A4u; // GA102/AD102 vidmem size in M
             info.core_class = 0xC57Du;
             info.window_class = 0xC57Eu;
             info.cursor_class = 0xC57Au;
+            info.compute_class = 0xC5C0u;
+            info.copy_class = 0xC5B5u;
+            info.sm_version = 75u;
+            info.max_optin_smem_bytes = 65536u;
             break;
         case NvidiaArch::Ampere:
             info.core_class = 0xC67Du;
             info.window_class = 0xC67Eu;
             info.cursor_class = 0xC67Au;
+            info.compute_class = 0xC7C0u;
+            info.copy_class = 0xC7B5u;
+            info.sm_version = 86u;
+            info.max_optin_smem_bytes = 101376u;
             break;
         case NvidiaArch::Ada:
             info.core_class = 0xC77Du;
             info.window_class = 0xC67Eu;
             info.cursor_class = 0xC67Au;
+            info.compute_class = 0xC9C0u;
+            info.copy_class = 0xC7B5u;
+            info.sm_version = 89u;
+            info.max_optin_smem_bytes = 101376u;
+            break;
+        case NvidiaArch::Blackwell:
+            info.core_class = 0xC87Du;
+            info.window_class = 0xC87Eu;
+            info.cursor_class = 0xC87Au;
+            info.compute_class = 0xCBC0u;
+            info.copy_class = 0xC9B5u;
+            info.sm_version = 120u;
+            info.max_optin_smem_bytes = 101376u;
             break;
         case NvidiaArch::Unknown:
             break;
@@ -51,7 +99,7 @@ constexpr usize kRegAmpereFbSizeMib = 0x1183A4u; // GA102/AD102 vidmem size in M
         case 0x167u: return make_chip_info(NvidiaArch::Turing, chipset, rev, "tu117", "NVIDIA Turing TU117 (NVDisplay 4.0)");
         case 0x168u: return make_chip_info(NvidiaArch::Turing, chipset, rev, "tu116", "NVIDIA Turing TU116 (NVDisplay 4.0)");
 
-        // Ampere (RTX 30 / RTX A-series; note 0x170 = GA100 is headless compute-only and excluded)
+        // Ampere (RTX 30 / RTX A-series; note 0x170 = GA100 datacenter compute-only excluded)
         case 0x172u: return make_chip_info(NvidiaArch::Ampere, chipset, rev, "ga102", "NVIDIA Ampere GA102 (NVDisplay 4.1)");
         case 0x173u: return make_chip_info(NvidiaArch::Ampere, chipset, rev, "ga103", "NVIDIA Ampere GA103 (NVDisplay 4.1)");
         case 0x174u: return make_chip_info(NvidiaArch::Ampere, chipset, rev, "ga104", "NVIDIA Ampere GA104 (NVDisplay 4.1)");
@@ -64,6 +112,13 @@ constexpr usize kRegAmpereFbSizeMib = 0x1183A4u; // GA102/AD102 vidmem size in M
         case 0x194u: return make_chip_info(NvidiaArch::Ada, chipset, rev, "ad104", "NVIDIA Ada AD104 (NVDisplay 4.2)");
         case 0x196u: return make_chip_info(NvidiaArch::Ada, chipset, rev, "ad106", "NVIDIA Ada AD106 (NVDisplay 4.2)");
         case 0x197u: return make_chip_info(NvidiaArch::Ada, chipset, rev, "ad107", "NVIDIA Ada AD107 (NVDisplay 4.2)");
+
+        // Blackwell (RTX 50 / RTX PRO Blackwell Generation; note 0x1A0/0x1B0 B100/B200 datacenter excluded)
+        case 0x1B2u: return make_chip_info(NvidiaArch::Blackwell, chipset, rev, "gb202", "NVIDIA Blackwell GB202 (NVDisplay 5.0)");
+        case 0x1B3u: return make_chip_info(NvidiaArch::Blackwell, chipset, rev, "gb203", "NVIDIA Blackwell GB203 (NVDisplay 5.0)");
+        case 0x1B5u: return make_chip_info(NvidiaArch::Blackwell, chipset, rev, "gb205", "NVIDIA Blackwell GB205 (NVDisplay 5.0)");
+        case 0x1B6u: return make_chip_info(NvidiaArch::Blackwell, chipset, rev, "gb206", "NVIDIA Blackwell GB206 (NVDisplay 5.0)");
+        case 0x1B7u: return make_chip_info(NvidiaArch::Blackwell, chipset, rev, "gb207", "NVIDIA Blackwell GB207 (NVDisplay 5.0)");
         default:
             break;
     }
@@ -145,13 +200,34 @@ constexpr NvidiaPciExactEntry kNvidiaExactPciTable[] = {
     {0x28A1u, 0x197u, "ad107", "NVIDIA GeForce RTX 4050 Laptop (AD107)"},
     {0x28E0u, 0x197u, "ad107", "NVIDIA GeForce RTX 4060 Laptop (AD107)"},
     {0x28E1u, 0x197u, "ad107", "NVIDIA GeForce RTX 4050 Laptop (AD107)"},
+
+    // Blackwell RTX 50
+    {0x2B85u, 0x1B2u, "gb202", "NVIDIA GeForce RTX 5090 (GB202)"},
+    {0x2B87u, 0x1B2u, "gb202", "NVIDIA GeForce RTX 5090 D (GB202)"},
+    {0x2BB1u, 0x1B2u, "gb202", "NVIDIA RTX PRO 6000 Blackwell (GB202)"},
+    {0x2C02u, 0x1B3u, "gb203", "NVIDIA GeForce RTX 5080 (GB203)"},
+    {0x2C05u, 0x1B3u, "gb203", "NVIDIA GeForce RTX 5070 Ti (GB203)"},
+    {0x2C18u, 0x1B3u, "gb203", "NVIDIA GeForce RTX 5090 Laptop (GB203)"},
+    {0x2C19u, 0x1B3u, "gb203", "NVIDIA GeForce RTX 5080 Laptop (GB203)"},
+    {0x2C58u, 0x1B3u, "gb203", "NVIDIA GeForce RTX 5090 Laptop (GB203)"},
+    {0x2C59u, 0x1B3u, "gb203", "NVIDIA GeForce RTX 5080 Laptop (GB203)"},
+    {0x2D04u, 0x1B5u, "gb205", "NVIDIA GeForce RTX 5070 (GB205)"},
+    {0x2F04u, 0x1B5u, "gb205", "NVIDIA GeForce RTX 5070 (GB205)"},
+    {0x2D18u, 0x1B5u, "gb205", "NVIDIA GeForce RTX 5070 Ti Laptop (GB205)"},
+    {0x2D58u, 0x1B5u, "gb205", "NVIDIA GeForce RTX 5070 Ti Laptop (GB205)"},
+    {0x2D83u, 0x1B6u, "gb206", "NVIDIA GeForce RTX 5060 Ti (GB206)"},
+    {0x2D84u, 0x1B6u, "gb206", "NVIDIA GeForce RTX 5060 (GB206)"},
+    {0x2D98u, 0x1B6u, "gb206", "NVIDIA GeForce RTX 5070 Laptop (GB206)"},
+    {0x2DD8u, 0x1B6u, "gb206", "NVIDIA GeForce RTX 5060 Laptop (GB206)"},
+    {0x2E18u, 0x1B7u, "gb207", "NVIDIA GeForce RTX 5050 Laptop (GB207)"},
 };
 
 [[nodiscard]] constexpr NvidiaArch arch_for_chipset_code(u16 chipset) noexcept {
-    const u16 top = as<u16>(chipset & 0x1F0u);
+    const u16 top = as<u16>(chipset & 0x3F0u);
     if (top == 0x160u) return NvidiaArch::Turing;
     if (top == 0x170u) return NvidiaArch::Ampere;
     if (top == 0x190u) return NvidiaArch::Ada;
+    if (top == 0x1B0u) return NvidiaArch::Blackwell;
     return NvidiaArch::Unknown;
 }
 
@@ -164,6 +240,20 @@ Optional<NvidiaChipInfo> parse_nvidia_pmc_boot0(u32 boot0) noexcept {
     const u16 chipset = as<u16>((boot0 >> 20) & 0x1FFu);
     const u8 rev = as<u8>(boot0 & 0xFFu);
     return info_from_chipset(chipset, rev);
+}
+
+Optional<NvidiaChipInfo> parse_nvidia_pmc_boot(u32 boot0, u32 boot42) noexcept {
+    if (const auto legacy = parse_nvidia_pmc_boot0(boot0); legacy.has_value()) {
+        return legacy;
+    }
+    if (boot42 == 0u || boot42 == 0xFFFFFFFFu) {
+        return {};
+    }
+    // NV_PMC_BOOT_42 (`BAR0 + 0x000A00`): [29:20] = 10-bit CHIP_ID (ARCH[29:24] | IMPL[23:20]),
+    // [19:12] = MAJOR_REVISION[19:16] | MINOR_REVISION[15:12].
+    const u16 chipset42 = as<u16>((boot42 >> 20) & 0x3FFu);
+    const u8 rev42 = as<u8>((boot42 >> 12) & 0xFFu);
+    return info_from_chipset(chipset42, rev42);
 }
 
 Optional<NvidiaChipInfo> classify_nvidia_gpu_pci_id(u16 vendor_id, u16 device_id) noexcept {
@@ -202,6 +292,16 @@ Optional<NvidiaChipInfo> classify_nvidia_gpu_pci_id(u16 vendor_id, u16 device_id
     if (device_id >= 0x2800u && device_id <= 0x287Fu) return info_from_chipset(0x196u, 0u); // AD106
     if (device_id >= 0x2880u && device_id <= 0x28FFu) return info_from_chipset(0x197u, 0u); // AD107
 
+    // Blackwell (0x2900..0x29FF B100/B200 datacenter compute-only excluded)
+    if (device_id >= 0x2B80u && device_id <= 0x2BFFu) return info_from_chipset(0x1B2u, 0u); // GB202
+    if (device_id >= 0x2C00u && device_id <= 0x2C7Fu) return info_from_chipset(0x1B3u, 0u); // GB203
+    if ((device_id >= 0x2D00u && device_id <= 0x2D7Fu) ||
+        (device_id >= 0x2F00u && device_id <= 0x2F7Fu)) {
+        return info_from_chipset(0x1B5u, 0u); // GB205
+    }
+    if (device_id >= 0x2D80u && device_id <= 0x2DFFu) return info_from_chipset(0x1B6u, 0u); // GB206
+    if (device_id >= 0x2E00u && device_id <= 0x2EFFu) return info_from_chipset(0x1B7u, 0u); // GB207
+
     return {};
 }
 
@@ -218,7 +318,7 @@ u64 query_nvidia_vram_bytes(const GpuMmioIo& bar0, NvidiaArch arch) noexcept {
         }
         return bytes;
     }
-    if (arch == NvidiaArch::Ampere || arch == NvidiaArch::Ada) {
+    if (arch == NvidiaArch::Ampere || arch == NvidiaArch::Ada || arch == NvidiaArch::Blackwell) {
         const u32 mib = bar0.read32(kRegAmpereFbSizeMib);
         if (mib == 0u || mib == 0xFFFFFFFFu) return 0u;
         return as<u64>(mib) << 20;

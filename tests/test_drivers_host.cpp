@@ -1,5 +1,6 @@
 #include "cmdeck/drivers/hda_codec.h"
 #include "cmdeck/drivers/nic_drivers.h"
+#include "cmdeck/drivers/nvidia_compute.h"
 #include "cmdeck/drivers/nvidia_display.h"
 #include "cmdeck/drivers/ps2_kbd.h"
 #include "cmdeck/drivers/usb.h"
@@ -713,6 +714,608 @@ keel::i32 main() {
                  !nv.using_vram_iso() && nv.chip_info().arch == NvidiaArch::Turing,
                  "nv.turing_host_dma_fallback_ok");
         nv.shutdown();
+    }
+
+    // 12. NVIDIA Multi-Process Compute Driver (Turing / Ampere / Ada / Blackwell RTX 5080 Laptop):
+    //     BOOT_42, 49-bit MMU (2 MiB Huge PTEs), RISC-V GSP-RM Radix3 + VRPC, 128-bit SASS,
+    //     and all 7 "Compute & AI-Ready Gate" tests (DMA overlap, FFT/IFFT, SGEMM/DGEMM, dp4a,
+    //     multi-process zero-copy share, cooperative Reclaimable eviction, & isolated Per-Context TDR).
+    {
+        // A) Blackwell NV_PMC_BOOT_42 (`0x000A00`) & RTX 5080 Laptop (`0x2C59` = GB203) classification
+        const auto boot_gb203 = parse_nvidia_pmc_boot(0x000000A1u, (0x1B3u << 20) | (0xA1u << 12));
+        st.check(boot_gb203.has_value() &&
+                 boot_gb203.value().arch == NvidiaArch::Blackwell &&
+                 boot_gb203.value().chipset == 0x1B3u &&
+                 boot_gb203.value().compute_class == 0xCBC0u &&
+                 boot_gb203.value().copy_class == 0xC9B5u &&
+                 boot_gb203.value().sm_version == 120u &&
+                 boot_gb203.value().firmware_dir == "gb203",
+                 "nv_comp.boot42_blackwell_gb203");
+        const auto pci_5080m = classify_nvidia_gpu_pci_id(0x10DEu, 0x2C59u);
+        const auto pci_5090 = classify_nvidia_gpu_pci_id(0x10DEu, 0x2B85u);
+        st.check(pci_5080m.has_value() && pci_5080m.value().arch == NvidiaArch::Blackwell &&
+                 pci_5080m.value().sm_version == 120u &&
+                 pci_5090.has_value() && pci_5090.value().chipset == 0x1B2u,
+                 "nv_comp.pci_rtx5080_laptop_and_rtx5090");
+
+        // B) Direct 49-bit 5-level `NvidiaMmu49` (`PDE3..Dual-PDE0..PTE4K`) & `NV_RAMIN` verification
+        {
+            NvidiaMmu49 mmu{};
+            st.check(mmu.init(pool.alloc).is_ok() && mmu.pdb_phys() != 0u, "nv_comp.mmu49_init");
+            const u64 va_2m = mmu.alloc_va_range(4ULL << 20, NvidiaMmu49::kPageSize2M);
+            st.check((va_2m & (NvidiaMmu49::kPageSize2M - 1ULL)) == 0ULL, "nv_comp.mmu49_2m_va_aligned");
+            st.check(mmu.map_huge_2m(va_2m, 0x0000000240000000ULL, 2u, NvidiaMmuAperture::VidMem, true).is_ok(),
+                     "nv_comp.mmu49_map_huge_2m");
+            const auto tr_2m = mmu.translate(va_2m + 0x123456ULL);
+            st.check(tr_2m.has_value() &&
+                     tr_2m.value().is_huge_2m &&
+                     tr_2m.value().aperture == NvidiaMmuAperture::VidMem &&
+                     tr_2m.value().writable &&
+                     !tr_2m.value().privileged &&
+                     tr_2m.value().phys_addr == (0x0000000240000000ULL + 0x123456ULL),
+                     "nv_comp.mmu49_translate_huge_2m_non_priv");
+
+            const u64 va_4k = mmu.alloc_va_range(8192ULL, NvidiaMmu49::kPageSize4K);
+            st.check(mmu.map_pages_4k(va_4k, 0x0000000180004000ULL, 2u, NvidiaMmuAperture::SysMemCoherent, false).is_ok(),
+                     "nv_comp.mmu49_map_4k_ro_sysmem");
+            const auto tr_4k = mmu.translate(va_4k + 0x1500ULL);
+            st.check(tr_4k.has_value() &&
+                     !tr_4k.value().is_huge_2m &&
+                     tr_4k.value().aperture == NvidiaMmuAperture::SysMemCoherent &&
+                     !tr_4k.value().writable &&
+                     !tr_4k.value().privileged &&
+                     tr_4k.value().phys_addr == (0x0000000180004000ULL + 0x1500ULL),
+                     "nv_comp.mmu49_translate_4k_sysmem");
+
+            StaticArray<u8, 4096> ramin{};
+            mmu.format_ramin_instance_block(ramin.as_mut_ref(), 0x12345000ULL, va_4k, 512u);
+            u32 pdb_lo = 0u;
+            mem_copy(&pdb_lo, ramin.data() + 0x0200u, 4u);
+            st.check((pdb_lo & 0x00000C00u) == 0x00000C00u, "nv_comp.ramin_ver2_pt_and_64k_bigpage_bits");
+
+            // Verify 4 KiB PTE4K leaf reclamation + GPU VA free-list reuse across 100 alloc/free cycles
+            // with ZERO growth in `allocated_table_pages()`, plus adjacent VA span coalescing!
+            const usize tables_before_free = mmu.allocated_table_pages();
+            bool cycle_ok = true;
+            for (u32 cyc = 0u; cyc < 100u; ++cyc) {
+                mmu.unmap_range(va_4k, 8192ULL);
+                mmu.free_va_range(va_4k, 8192ULL);
+                if (mmu.free_table_page_count() < 1u) { cycle_ok = false; break; }
+                const u64 reused = mmu.alloc_va_range(8192ULL, NvidiaMmu49::kPageSize4K);
+                if (reused != va_4k ||
+                    !mmu.map_pages_4k(reused, 0x0000000190000000ULL, 2u, NvidiaMmuAperture::VidMem, true).is_ok() ||
+                    mmu.allocated_table_pages() != tables_before_free) {
+                    cycle_ok = false;
+                    break;
+                }
+            }
+            st.check(cycle_ok, "nv_comp.mmu49_100_cycles_reused_va_and_pte4k_zero_leak");
+
+            // Now free both `va_2m` and `va_4k` and verify they coalesce into 1 contiguous free VA span!
+            mmu.unmap_range(va_2m, 4ULL << 20);
+            mmu.free_va_range(va_2m, 4ULL << 20);
+            mmu.unmap_range(va_4k, 8192ULL);
+            mmu.free_va_range(va_4k, 8192ULL);
+            st.check(!mmu.translate(va_2m).has_value() && mmu.free_va_span_count() == 1u,
+                     "nv_comp.mmu49_unmap_and_coalesce_adjacent_va_spans");
+            mmu.shutdown();
+        }
+
+        // C) 128-bit NVIDIA SASS compiler & scoreboard validator across SM75 / SM86 / SM89 / SM120
+        {
+            GpuIrModule mod{};
+            mod.stage = GpuShaderStage::Compute;
+            mod.workgroup_size[0] = 32u;
+            mod.shared_mem_bytes = 256u;
+            const u32 r_tid = mod.alloc_vreg(GpuIrType{GpuIrBase::UInt, 1u, 1u, 0u});
+            const u32 r_rev = mod.alloc_vreg(GpuIrType{GpuIrBase::UInt, 1u, 1u, 0u});
+            const u32 r_val = mod.alloc_vreg(GpuIrType{GpuIrBase::Float, 1u, 1u, 0u});
+            const u32 r_sum = mod.alloc_vreg(GpuIrType{GpuIrBase::Float, 1u, 1u, 0u});
+            const u32 r_d0 = mod.alloc_vreg(GpuIrType{GpuIrBase::Float64, 1u, 1u, 0u});
+            const u32 r_dp = mod.alloc_vreg(GpuIrType{GpuIrBase::Int, 1u, 1u, 0u});
+
+            auto emit_ir = [&](GpuIrOp op, GpuIrBase b, u32 dst, u32 s0 = kGpuIrNoReg, u32 s1 = kGpuIrNoReg, u32 s2 = kGpuIrNoReg) noexcept {
+                GpuIrInst in{};
+                in.op = op;
+                in.type = GpuIrType{b, 1u, 1u, 0u};
+                in.dst = dst;
+                in.src[0] = s0;
+                in.src[1] = s1;
+                in.src[2] = s2;
+                mod.insts.push_back(in);
+            };
+            const u32 r_c1 = mod.alloc_vreg(GpuIrType{GpuIrBase::Float, 1u, 1u, 0u});
+            emit_ir(GpuIrOp::LoadLocalId, GpuIrBase::UInt, r_tid);
+            emit_ir(GpuIrOp::ImmFloat, GpuIrBase::Float, r_c1);
+            emit_ir(GpuIrOp::BitReverseU32, GpuIrBase::UInt, r_rev, r_tid);
+            emit_ir(GpuIrOp::BufferLoadU32, GpuIrBase::Float, r_val, r_tid);
+            emit_ir(GpuIrOp::SharedStoreU32, GpuIrBase::UInt, kGpuIrNoReg, r_tid, r_val);
+            emit_ir(GpuIrOp::WorkgroupBarrier, GpuIrBase::Void, kGpuIrNoReg);
+            emit_ir(GpuIrOp::SharedLoadU32, GpuIrBase::Float, r_val, r_tid);
+            // Put `r_val` (`LDS` B2 barrier) strictly in `src1` (`r_c1 + r_val`) to verify `src1` scoreboard wait!
+            emit_ir(GpuIrOp::Add, GpuIrBase::Float, r_val, r_c1, r_val);
+            emit_ir(GpuIrOp::SubgroupAddF32, GpuIrBase::Float, r_sum, r_val);
+            emit_ir(GpuIrOp::F2D, GpuIrBase::Float64, r_d0, r_sum);
+            emit_ir(GpuIrOp::Fma, GpuIrBase::Float64, r_d0, r_d0, r_d0, r_d0);
+            emit_ir(GpuIrOp::IDot4S8, GpuIrBase::Int, r_dp, r_tid, r_rev, r_tid);
+            emit_ir(GpuIrOp::BufferStoreU32, GpuIrBase::UInt, kGpuIrNoReg, r_tid, r_sum);
+
+            const u32 sms[4]{75u, 86u, 89u, 120u};
+            bool all_sms_ok = true;
+            for (usize si = 0u; si < 4u; ++si) {
+                auto kr = compile_nvidia_sass_compute(mod, sms[si]);
+                if (!kr.is_ok()) { all_sms_ok = false; break; }
+                auto vr = validate_nvidia_sass_kernel(kr.value());
+                if (!vr.is_ok() || !vr.value().has_exit || !vr.value().has_bra_self_padding ||
+                    vr.value().fp64_alu_count == 0u || vr.value().dp4a_count == 0u ||
+                    vr.value().shared_mem_count < 2u || vr.value().barrier_sync_count != 1u ||
+                    vr.value().shuffle_count == 0u ||
+                    vr.value().carry_hi_add_count < 2u || vr.value().scoreboard_wait_count == 0u) {
+                    all_sms_ok = false;
+                    break;
+                }
+            }
+            st.check(all_sms_ok, "nv_comp.sass_sm75_sm86_sm89_sm120_64bit_carry_and_src1_scoreboard_valid");
+        }
+
+        // D) Full Hardware MMIO + RISC-V GSP-RM Firmware + 7 "Compute & AI-Ready Gate" Tests on RTX 5080 Laptop (GB203)
+        class FakeNvidiaComputeBar0 final : public GpuMmioIo {
+        public:
+            FakeNvidiaComputeBar0() noexcept { m_regs.resize(0x900000u, u8{0}); }
+
+            [[nodiscard]] u32 read32(usize offset) const noexcept override {
+                if (offset + 4u > m_regs.size()) return 0u;
+                u32 v = 0u;
+                mem_copy(&v, m_regs.data() + offset, sizeof(v));
+                return v;
+            }
+
+            void write32(usize offset, u32 value) noexcept override {
+                if (offset + 4u > m_regs.size()) return;
+                // Simulate real silicon PLM Level-3 protection on WPR2 (`0x1FA824`/`0x1FA828`):
+                // direct host CPU writes are silently ignored by silicon!
+                if ((offset == 0x1FA824u || offset == 0x1FA828u) && !sec2_wpr_unlocked) {
+                    ++blocked_plm_wpr_writes;
+                    return;
+                }
+                // Heavy-Secure `NV_PSEC` (`SEC2` Falcon @ `0x840000`):
+                // DMA command (`0x840118`) completes immediately (clears BUSY bit 1)
+                if (offset == 0x840118u) {
+                    ++sec2_imem_blocks;
+                    value &= ~0x02u;
+                }
+                // `NV_PSEC` STARTCPU (`0x840100` bit 1): executes HS `booter_load`, configures PLM WPR2, and sets HALTED (`0x10`)!
+                if (offset == 0x840100u && (value & 0x02u) != 0u) {
+                    ++sec2_starts;
+                    sec2_wpr_unlocked = true;
+                    const u64 mb0 = as<u64>(read32(0x840040u));
+                    const u64 mb1 = as<u64>(read32(0x840044u));
+                    const u64 meta_pa = mb0 | (mb1 << 32);
+                    if (meta_pa != 0ULL) {
+                        const auto* meta_u64 = reinterpret_cast<const u64*>(as<usize>(meta_pa));
+                        if (meta_u64[0] == NvidiaGspClient::kWprMetaMagic) {
+                            const u32 wpr_lo = as<u32>((meta_u64[6] >> 12) << 4) | 1u;
+                            const u32 wpr_hi = as<u32>((meta_u64[7] >> 12) << 4);
+                            mem_copy(m_regs.data() + 0x1FA824u, &wpr_lo, 4u);
+                            mem_copy(m_regs.data() + 0x1FA828u, &wpr_hi, 4u);
+                        }
+                    }
+                    value = (value & ~0x02u) | 0x10u; // HALTED = completed cleanly
+                }
+                // MMU TLB invalidate (0x100CBC) auto-completes (clears trigger bit 31)
+                if (offset == 0x100CBCu && (value & 0x80000000u) != 0u) {
+                    ++tlb_flushes;
+                    value &= ~0x80000000u;
+                }
+                // Usermode channel doorbell (`0x810090` NV_USERMODE_NOTIFY_CHANNEL_PENDING)
+                if (offset == 0x810090u) {
+                    ++doorbells;
+                    last_token = value;
+                }
+                // GSP-RM Command Queue write doorbell (`0x110C00`)
+                if (offset == 0x110C00u) {
+                    ++gsp_cmd_kicks;
+                }
+                // GSP-RM RISC-V STARTCPU (`0x110100` bit 1): requires WPR2 valid bit (`0x1FA824 & 1`)!
+                if (offset == 0x110100u && (value & 0x02u) != 0u && (read32(0x1FA824u) & 1u) != 0u) {
+                    ++gsp_cpu_starts;
+                    const u64 mb_lo = as<u64>(read32(0x110040u));
+                    const u64 mb_hi = as<u64>(read32(0x110044u));
+                    const u64 wpr_meta_phys = mb_lo | (mb_hi << 32);
+                    if (wpr_meta_phys != 0ULL) {
+                        const auto* meta_u64 = reinterpret_cast<const u64*>(as<usize>(wpr_meta_phys));
+                        if (meta_u64[0] == NvidiaGspClient::kWprMetaMagic && meta_u64[5] != 0ULL) {
+                            auto* stat_ring = reinterpret_cast<u8*>(as<usize>(meta_u64[5]));
+                            struct InitDoneHdr {
+                                u32 auth0;
+                                u32 auth1;
+                                u32 csum;
+                                u32 seq;
+                                u32 elems;
+                                u32 magic;
+                                u32 func;
+                                u32 len;
+                            } evt{0u, 0u, 0u, 1u, 1u, NvidiaGspClient::kVrpcMagic, NvidiaGspClient::kEventGspInitDone, 0u};
+                            mem_copy(stat_ring + 4096u, &evt, sizeof(evt));
+                        }
+                    }
+                }
+                mem_copy(m_regs.data() + offset, &value, sizeof(value));
+            }
+
+            void udelay(u32) const noexcept override {}
+            [[nodiscard]] usize window_size() const noexcept override { return m_regs.size(); }
+
+            bool sec2_wpr_unlocked = false;
+            u32 blocked_plm_wpr_writes = 0u;
+            u32 sec2_imem_blocks = 0u;
+            u32 sec2_starts = 0u;
+            u32 tlb_flushes = 0u;
+            u32 doorbells = 0u;
+            u32 last_token = 0u;
+            u32 gsp_cmd_kicks = 0u;
+            u32 gsp_cpu_starts = 0u;
+
+        private:
+            Array<u8> m_regs{};
+        };
+
+        // Build a synthetic 12 KiB (3-page) RISC-V ELF64 GSP firmware image (`\x7FELF`, ELFCLASS64=2, EM_RISCV=243)
+        Array<u8> fake_gsp_elf{};
+        fake_gsp_elf.resize(12288u, u8{0xA5u});
+        fake_gsp_elf[0] = 0x7Fu;
+        fake_gsp_elf[1] = 'E';
+        fake_gsp_elf[2] = 'L';
+        fake_gsp_elf[3] = 'F';
+        fake_gsp_elf[4] = 2u;   // ELFCLASS64
+        fake_gsp_elf[5] = 1u;   // ELFDATA2LSB
+        const u16 em_riscv = 243u;
+        mem_copy(fake_gsp_elf.data() + 18u, &em_riscv, sizeof(em_riscv));
+
+        FakeNvidiaComputeBar0 cbar0{};
+        cbar0.write32(0x000000u, 0x000000A1u);                       // Extended BOOT_42 marker in BOOT_0
+        cbar0.write32(0x000A00u, (0x1B3u << 20) | (0xA1u << 12));    // GB203 (Blackwell)
+        cbar0.write32(0x1183A4u, 16384u);                            // 16 GiB GDDR7 VRAM
+
+        // Verify standalone `NvidiaGspRadix3` builds 3 leaf pages for our 12 KiB RISC-V image
+        {
+            NvidiaGspRadix3 r3{};
+            st.check(r3.build(pool.alloc, ByteRef(fake_gsp_elf.data(), fake_gsp_elf.size())).is_ok() &&
+                     r3.leaf_page_count() == 3u && r3.root_phys() != 0u,
+                     "nv_comp.gsp_radix3_3pages_built");
+        }
+
+        // Initialize `NvidiaComputeDevice` as a dedicated headless dGPU (`RTX 5080 Laptop 0x2C59`)
+        // alongside an active iGPU display, and register it into `global_gpu_compute_registry()` via `CMDECK_ABI`!
+        Array<u8> fake_booter_hs{};
+        fake_booter_hs.resize(1024u, u8{0x5Cu}); // 4 x 256B Heavy-Secure SEC2 `booter_load` blocks
+
+        global_gpu_compute_registry().clear();
+        NvidiaComputeDevice nv_comp{};
+        NvidiaComputeInitOptions copts{};
+        copts.shares_engine_with_ui = false; // Headless dGPU while Intel Xe iGPU drives display!
+        copts.reserved_display_bytes = 0u;
+        copts.gsp_firmware_blob = ByteRef(fake_gsp_elf.data(), fake_gsp_elf.size());
+        copts.booter_load_blob = ByteRef(fake_booter_hs.data(), fake_booter_hs.size());
+        copts.allow_simulated_gsp = false; // Require real SEC2 WPR2 unlock + RISC-V GSP_INIT_DONE VRPC!
+        copts.enable_host_execution_mirror = true;
+
+        st.check(nv_comp.init_mmio(pool.alloc, cbar0, {}, 0u, 0x2C59u, copts).is_ok(),
+                 "nv_comp.rtx5080_headless_init_ok");
+        st.check(nv_comp.native_self_test_passed() &&
+                 nv_comp.gsp_client().is_ready() &&
+                 nv_comp.gsp_client().is_sec2_booter_executed() &&
+                 nv_comp.gsp_client().is_hardware_gsp_booted() &&
+                 cbar0.sec2_starts == 1u &&
+                 cbar0.sec2_imem_blocks == 4u &&
+                 cbar0.gsp_cpu_starts == 1u &&
+                 cbar0.gsp_cmd_kicks >= 3u,
+                 "nv_comp.sec2_hs_booter_wpr2_and_gsp_riscv_verified");
+
+        const auto reg_idx = global_gpu_compute_registry().register_adapter(nv_comp.make_abi_ops());
+        st.check(reg_idx.is_ok() && global_gpu_compute_registry().adapter_count() == 1u,
+                 "nv_comp.registered_in_compute_hal_via_cmdeck_abi");
+        const auto pref = global_gpu_compute_registry().select_preferred_compute_adapter(true);
+        st.check(pref.has_value(), "nv_comp.preferred_fp64_adapter_selected");
+        const GpuComputeAdapter hal = pref.value();
+
+        // GATE 1: Topology, Caps, 2 MiB Huge Pages, Quotas, & Cooperative `Reclaimable` VRAM Eviction
+        const auto caps_res = hal.query_caps();
+        st.check(caps_res.is_ok() &&
+                 caps_res.value().backend == GpuBackendKind::Nvidia &&
+                 caps_res.value().arch_code == 120u &&
+                 !caps_res.value().shares_engine_with_ui &&
+                 caps_res.value().reserved_display_bytes == 0u &&
+                 caps_res.value().total_vram_bytes == (16384ULL << 20) &&
+                 caps_res.value().usable_vram_bytes == ((16384ULL - 64ULL) << 20) &&
+                 caps_res.value().has_fp64_alu &&
+                 caps_res.value().fp64_rate_denom == 64u &&
+                 caps_res.value().supports_multi_context &&
+                 caps_res.value().supports_preemption &&
+                 caps_res.value().supports_buffer_share &&
+                 caps_res.value().supports_2m_pages &&
+                 caps_res.value().max_optin_shared_mem_bytes >= 65536u,
+                 "nv_comp.gate1_caps_and_headless_vram_budget");
+
+        GpuContextCreateDesc cdesc_a{};
+        cdesc_a.owner_pid = 101u;
+        cdesc_a.priority = GpuContextPriority::Normal;
+        cdesc_a.max_vram_quota_bytes = 8ULL << 20; // 8 MiB strict quota for Process A
+        const auto ctx_a_res = hal.create_context(cdesc_a);
+        st.check(ctx_a_res.is_ok(), "nv_comp.gate1_ctx_a_created");
+        const u64 ctx_a = ctx_a_res.value();
+
+        const auto huge_buf = hal.alloc_buffer(ctx_a, 4ULL << 20, GpuAllocFlags::kVram | GpuAllocFlags::kHuge2M);
+        st.check(huge_buf.is_ok() && huge_buf.value().page_granularity == (2u << 20),
+                 "nv_comp.gate1_2mib_huge_page_allocated");
+        const auto huge_tr = nv_comp.debug_translate_va(ctx_a, huge_buf.value().gpu_va);
+        st.check(huge_tr.has_value() && huge_tr.value().is_huge_2m && !huge_tr.value().privileged,
+                 "nv_comp.gate1_2mib_pde0_verified_in_hw_pt");
+
+        // Allocate 4 MiB Reclaimable cache (hits 8 MiB quota), verify next 2 MiB fails on quota, then reclaim!
+        const auto cache_buf = hal.alloc_buffer(
+            ctx_a, 4ULL << 20, GpuAllocFlags::kVram | GpuAllocFlags::kHuge2M | GpuAllocFlags::kReclaimableCache);
+        st.check(cache_buf.is_ok(), "nv_comp.gate1_reclaimable_cache_allocated");
+        st.check(!hal.alloc_buffer(ctx_a, 2ULL << 20, GpuAllocFlags::kVram).is_ok(),
+                 "nv_comp.gate1_per_process_vram_quota_enforced");
+        const auto rec = hal.reclaim_cache(4ULL << 20);
+        st.check(rec.is_ok() && rec.value() == (4ULL << 20),
+                 "nv_comp.gate1_cooperative_reclaim_freed_4mib");
+        const auto st_after_rec = hal.query_context_stats(ctx_a);
+        st.check(st_after_rec.is_ok() && st_after_rec.value().vram_pressure_pending &&
+                 st_after_rec.value().reclaimable_vram_bytes == 0u,
+                 "nv_comp.gate1_vram_pressure_flagged_on_ctx_a");
+        st.check(hal.free_buffer(ctx_a, huge_buf.value().buffer_id).is_ok(), "nv_comp.gate1_free_huge_ok");
+
+        // GATE 2 & 3: Async DMA `Transfer` <-> `Compute` 64-bit `TimelineFence` + 64-pt Complex64 `FFT -> IFFT`
+        GpuContextCreateDesc cdesc_k{};
+        cdesc_k.owner_pid = 0u; // Ring-0 numkit kernel context
+        cdesc_k.priority = GpuContextPriority::Interactive;
+        const u64 ctx_k = hal.create_context(cdesc_k).value();
+
+        constexpr u32 kFftN = 64u;
+        StaticArray<f32, kFftN * 2u> fft_host_in{};
+        StaticArray<f32, kFftN * 2u> fft_host_out{};
+        for (u32 i = 0u; i < kFftN; ++i) {
+            const f32 t = as<f32>(i) / as<f32>(kFftN);
+            fft_host_in[i * 2u + 0u] = 1.5f + 0.75f * as<f32>(i % 8u) - 0.2f * t;
+            fft_host_in[i * 2u + 1u] = -0.5f + 0.125f * as<f32>(i % 5u);
+        }
+
+        const auto shm_in = hal.import_host_memory(
+            ctx_k, 0x10000000ULL, fft_host_in.data(), sizeof(fft_host_in), GpuAllocFlags::kReadOnly);
+        const auto shm_out = hal.import_host_memory(
+            ctx_k, 0x10002000ULL, fft_host_out.data(), sizeof(fft_host_out), GpuAllocFlags::kNone);
+        const auto vram_t0 = hal.alloc_buffer(ctx_k, sizeof(fft_host_in), GpuAllocFlags::kVram).value();
+        const auto vram_t1 = hal.alloc_buffer(ctx_k, sizeof(fft_host_in), GpuAllocFlags::kVram).value();
+        const auto vram_t2 = hal.alloc_buffer(ctx_k, sizeof(fft_host_in), GpuAllocFlags::kVram).value();
+        st.check(shm_in.is_ok() && shm_out.is_ok(), "nv_comp.gate2_import_pinned_host_shm_ok");
+
+        GpuProgramCreateDesc fft_pdesc{};
+        fft_pdesc.format = ComputeProgramFormat::NativeIsa;
+        fft_pdesc.builtin = NativeKernelBuiltin::FftRadixStockham;
+        const u64 prog_fft = hal.create_program(ctx_k, fft_pdesc).value();
+        // Use > 32-bit sequence numbers (`> 2^34`) to verify zero upper-dword truncation in 64-bit semaphores!
+        constexpr u64 kSeq1 = 0x0000000500000001ULL;
+        constexpr u64 kSeq2 = 0x0000000500000002ULL;
+        const auto fence = hal.create_fence(ctx_k, 0x0000000500000000ULL).value();
+
+        // Single pipelined batch across Async Copy Engine + Compute Queue synchronized solely via 64-bit TimelineFence!
+        StaticArray<GpuComputeCmd, 8> fft_cmds{};
+        // 1) Transfer Queue: DMA copy Shm -> VRAM t0, signal fence = kSeq1
+        fft_cmds[0].kind = GpuCmdKind::CopyBuffer;
+        fft_cmds[0].queue = GpuQueueKind::Transfer;
+        fft_cmds[0].src_buffer_id = shm_in.value().buffer_id;
+        fft_cmds[0].dst_buffer_id = vram_t0.buffer_id;
+        fft_cmds[0].byte_count = sizeof(fft_host_in);
+        fft_cmds[1].kind = GpuCmdKind::SignalFence;
+        fft_cmds[1].queue = GpuQueueKind::Transfer;
+        fft_cmds[1].fence_id = fence.fence_id;
+        fft_cmds[1].fence_value = kSeq1;
+        // 2) Compute Queue: GPU-wait fence >= kSeq1, run Forward FFT (t0 -> t1), run Inverse IFFT (t1 -> t2), signal fence = kSeq2
+        fft_cmds[2].kind = GpuCmdKind::WaitFence;
+        fft_cmds[2].queue = GpuQueueKind::Compute;
+        fft_cmds[2].fence_id = fence.fence_id;
+        fft_cmds[2].fence_value = kSeq1;
+
+        fft_cmds[3].kind = GpuCmdKind::Dispatch;
+        fft_cmds[3].queue = GpuQueueKind::Compute;
+        fft_cmds[3].program_id = prog_fft;
+        fft_cmds[3].bindings[0] = vram_t0.buffer_id;
+        fft_cmds[3].bindings[1] = vram_t1.buffer_id;
+        fft_cmds[3].binding_count = 2u;
+        const u32 fwd_push[3]{kFftN, 1u, 0u};
+        mem_copy(fft_cmds[3].push_constants, fwd_push, sizeof(fwd_push));
+        fft_cmds[3].push_const_bytes = sizeof(fwd_push);
+
+        fft_cmds[4].kind = GpuCmdKind::Dispatch;
+        fft_cmds[4].queue = GpuQueueKind::Compute;
+        fft_cmds[4].program_id = prog_fft;
+        fft_cmds[4].bindings[0] = vram_t1.buffer_id;
+        fft_cmds[4].bindings[1] = vram_t2.buffer_id;
+        fft_cmds[4].binding_count = 2u;
+        const u32 inv_push[3]{kFftN, 1u, 1u};
+        mem_copy(fft_cmds[4].push_constants, inv_push, sizeof(inv_push));
+        fft_cmds[4].push_const_bytes = sizeof(inv_push);
+
+        fft_cmds[5].kind = GpuCmdKind::SignalFence;
+        fft_cmds[5].queue = GpuQueueKind::Compute;
+        fft_cmds[5].fence_id = fence.fence_id;
+        fft_cmds[5].fence_value = kSeq2;
+        // 3) Transfer Queue: GPU-wait fence >= kSeq2, DMA copy VRAM t2 -> Shm out
+        fft_cmds[6].kind = GpuCmdKind::WaitFence;
+        fft_cmds[6].queue = GpuQueueKind::Transfer;
+        fft_cmds[6].fence_id = fence.fence_id;
+        fft_cmds[6].fence_value = kSeq2;
+        fft_cmds[7].kind = GpuCmdKind::CopyBuffer;
+        fft_cmds[7].queue = GpuQueueKind::Transfer;
+        fft_cmds[7].src_buffer_id = vram_t2.buffer_id;
+        fft_cmds[7].dst_buffer_id = shm_out.value().buffer_id;
+        fft_cmds[7].byte_count = sizeof(fft_host_out);
+
+        const u32 kicks_before = cbar0.doorbells;
+        st.check(hal.submit_batch(ctx_k, fft_cmds.as_ref()).is_ok(), "nv_comp.gate2_3_submit_dma_fft_ifft_batch_ok");
+        st.check(cbar0.doorbells == kicks_before + 2u &&
+                 hal.wait_fence(ctx_k, fence.fence_id, kSeq2).is_ok() &&
+                 *fence.cpu_seq_ptr == kSeq2,
+                 "nv_comp.gate2_dual_queue_doorbells_and_full_64bit_timeline_fence_ok");
+
+        // Verify Dynamic QMD Slab Growth when a single batch exceeds 64 Dispatches (`80 > 64`)!
+        st.check(nv_comp.debug_context_qmd_slab_count(ctx_k) == 1u, "nv_comp.qmd_initial_1_slab");
+        Array<GpuComputeCmd> big_batch{};
+        big_batch.resize(80u, fft_cmds[3]);
+        st.check(hal.submit_batch(ctx_k, big_batch.as_ref()).is_ok() &&
+                 nv_comp.debug_context_qmd_slab_count(ctx_k) == 2u,
+                 "nv_comp.qmd_slab_autogrew_for_80_dispatch_batch");
+
+        f64 fft_max_err = 0.0;
+        for (u32 i = 0u; i < kFftN * 2u; ++i) {
+            const f64 err = keel::abs(as<f64>(fft_host_out[i]) - as<f64>(fft_host_in[i]));
+            if (err > fft_max_err) fft_max_err = err;
+        }
+        st.check(fft_max_err < 1e-5, "nv_comp.gate3_complex64_fft_ifft_roundtrip_accuracy");
+
+        // GATE 4 & 5: Scientific IEEE-754 `FP64 DGEMM` (`[8x8]`) & Quantized AI `Q8 dp4a GEMV`
+        {
+            StaticArray<f64, 64> da{};
+            StaticArray<f64, 64> db{};
+            StaticArray<f64, 64> dc{};
+            for (u32 i = 0u; i < 64u; ++i) {
+                da[i] = as<f64>(i + 1u) * 0.125;
+                db[i] = (i % 9u == 0u) ? 2.0 : -0.5;
+            }
+            const auto ba = hal.import_host_memory(ctx_k, 0x10010000ULL, da.data(), sizeof(da)).value();
+            const auto bb = hal.import_host_memory(ctx_k, 0x10012000ULL, db.data(), sizeof(db)).value();
+            const auto bc = hal.import_host_memory(ctx_k, 0x10014000ULL, dc.data(), sizeof(dc)).value();
+
+            GpuProgramCreateDesc dpdesc{};
+            dpdesc.format = ComputeProgramFormat::NativeIsa;
+            dpdesc.builtin = NativeKernelBuiltin::DgemmTiled;
+            const u64 prog_dgemm = hal.create_program(ctx_k, dpdesc).value();
+
+            GpuComputeCmd dcmd{};
+            dcmd.kind = GpuCmdKind::Dispatch;
+            dcmd.program_id = prog_dgemm;
+            dcmd.bindings[0] = ba.buffer_id;
+            dcmd.bindings[1] = bb.buffer_id;
+            dcmd.bindings[2] = bc.buffer_id;
+            dcmd.binding_count = 3u;
+            const u32 ddims[3]{8u, 8u, 8u};
+            mem_copy(dcmd.push_constants, ddims, sizeof(ddims));
+            dcmd.push_const_bytes = sizeof(ddims);
+            st.check(hal.submit_batch(ctx_k, ArrayRef<GpuComputeCmd>(&dcmd, 1u)).is_ok(), "nv_comp.gate4_dgemm_fp64_submit");
+
+            f64 dgemm_err = 0.0;
+            for (u32 r = 0u; r < 8u; ++r) {
+                for (u32 c = 0u; c < 8u; ++c) {
+                    f64 ref = 0.0;
+                    for (u32 p = 0u; p < 8u; ++p) ref += da[r * 8u + p] * db[p * 8u + c];
+                    const f64 df = keel::abs(dc[r * 8u + c] - ref);
+                    if (df > dgemm_err) dgemm_err = df;
+                }
+            }
+            st.check(dgemm_err < 1e-12, "nv_comp.gate4_dgemm_fp64_ieee_exact");
+
+            // Gate 5: Quantized INT8 `dp4a` GEMV (`4 rows x 16 int8 cols`)
+            StaticArray<i8, 64> w_i8{};
+            StaticArray<i8, 16> x_i8{};
+            StaticArray<i32, 4> y_i32{};
+            for (u32 i = 0u; i < 64u; ++i) w_i8[i] = as<i8>((as<i32>(i) % 11) - 5);
+            for (u32 i = 0u; i < 16u; ++i) x_i8[i] = as<i8>(as<i32>(i) - 7);
+            const auto bw = hal.import_host_memory(ctx_k, 0x10020000ULL, w_i8.data(), sizeof(w_i8)).value();
+            const auto bx = hal.import_host_memory(ctx_k, 0x10021000ULL, x_i8.data(), sizeof(x_i8)).value();
+            const auto by = hal.import_host_memory(ctx_k, 0x10022000ULL, y_i32.data(), sizeof(y_i32)).value();
+
+            GpuProgramCreateDesc qpdesc{};
+            qpdesc.format = ComputeProgramFormat::NativeIsa;
+            qpdesc.builtin = NativeKernelBuiltin::Q8GemvDp4a;
+            const u64 prog_q8 = hal.create_program(ctx_k, qpdesc).value();
+
+            GpuComputeCmd qcmd{};
+            qcmd.kind = GpuCmdKind::Dispatch;
+            qcmd.program_id = prog_q8;
+            qcmd.bindings[0] = bw.buffer_id;
+            qcmd.bindings[1] = bx.buffer_id;
+            qcmd.bindings[2] = by.buffer_id;
+            qcmd.binding_count = 3u;
+            const u32 qdims[2]{4u, 4u}; // 4 rows, 4 packed u32 (= 16 int8)
+            mem_copy(qcmd.push_constants, qdims, sizeof(qdims));
+            qcmd.push_const_bytes = sizeof(qdims);
+            st.check(hal.submit_batch(ctx_k, ArrayRef<GpuComputeCmd>(&qcmd, 1u)).is_ok(), "nv_comp.gate5_q8_dp4a_submit");
+
+            bool q8_exact = true;
+            for (u32 r = 0u; r < 4u; ++r) {
+                i32 ref = 0;
+                for (u32 c = 0u; c < 16u; ++c) ref += as<i32>(w_i8[r * 16u + c]) * as<i32>(x_i8[c]);
+                if (y_i32[r] != ref) q8_exact = false;
+            }
+            st.check(q8_exact, "nv_comp.gate5_q8_dp4a_gemv_exact");
+        }
+
+        // GATE 6 & 7: Multi-Process Isolation, Zero-Copy Cross-Process VRAM Share, & Isolated Per-Context TDR
+        {
+            GpuContextCreateDesc cdesc_b{};
+            cdesc_b.owner_pid = 202u; // Process B sharing the exact same RTX 5080!
+            cdesc_b.priority = GpuContextPriority::Interactive;
+            const u64 ctx_b = hal.create_context(cdesc_b).value();
+
+            // Process A allocates a VRAM buffer, fills it via DMA FillBuffer (`0x40000000` = 2.0f), and exports token
+            const auto shared_a = hal.alloc_buffer(ctx_a, 4096u, GpuAllocFlags::kVram).value();
+            // Verify Process B CANNOT translate or see Process A's private `gpu_va` before explicit import!
+            const auto tr_a_in_a = nv_comp.debug_translate_va(ctx_a, shared_a.gpu_va);
+            const auto tr_a_in_b_before = nv_comp.debug_translate_va(ctx_b, shared_a.gpu_va);
+            st.check(tr_a_in_a.has_value() && !tr_a_in_b_before.has_value(),
+                     "nv_comp.gate6_per_process_49bit_mmu_isolated");
+
+            GpuComputeCmd fill_cmd{};
+            fill_cmd.kind = GpuCmdKind::FillBuffer;
+            fill_cmd.queue = GpuQueueKind::Transfer;
+            fill_cmd.dst_buffer_id = shared_a.buffer_id;
+            fill_cmd.byte_count = 64u;
+            fill_cmd.fill_pattern_u32 = keel::bit_cast<u32>(3.5f);
+            st.check(hal.submit_batch(ctx_a, ArrayRef<GpuComputeCmd>(&fill_cmd, 1u)).is_ok(),
+                     "nv_comp.gate6_ctx_a_fill_vram_ok");
+
+            const auto tok = hal.export_buffer(ctx_a, shared_a.buffer_id);
+            st.check(tok.is_ok() && tok.value().size_bytes == 4096u, "nv_comp.gate6_ctx_a_export_token_ok");
+
+            // Process B imports the token directly into Process B's own 49-bit `PDB` (same physical VRAM, zero RAM copy!)
+            const auto shared_in_b = hal.import_shared_buffer(ctx_b, tok.value());
+            st.check(shared_in_b.is_ok(), "nv_comp.gate6_ctx_b_import_shared_vram_ok");
+            const auto tr_b = nv_comp.debug_translate_va(ctx_b, shared_in_b.value().gpu_va);
+            st.check(tr_b.has_value() && tr_b.value().phys_addr == tr_a_in_a.value().phys_addr,
+                     "nv_comp.gate6_zero_copy_same_vram_phys_in_two_pdbs");
+
+            // Gate 7: Simulate Process A hanging and trigger Per-Context TDR reset on Process A ONLY!
+            st.check(hal.reset_context_tdr(ctx_a).is_ok(), "nv_comp.gate7_per_context_tdr_reset_ctx_a");
+            const auto st_a = hal.query_context_stats(ctx_a).value();
+            const auto st_b = hal.query_context_stats(ctx_b).value();
+            st.check(st_a.context_lost && st_a.tdr_resets == 1u && !st_b.context_lost && st_b.tdr_resets == 0u,
+                     "nv_comp.gate7_ctx_a_isolated_ctx_b_unharmed");
+            // Further submissions on lost ctx_a are rejected, while ctx_b still reads the shared VRAM data cleanly!
+            st.check(!hal.submit_batch(ctx_a, ArrayRef<GpuComputeCmd>(&fill_cmd, 1u)).is_ok(),
+                     "nv_comp.gate7_lost_ctx_a_rejects_submit");
+
+            StaticArray<f32, 16> readback_b{};
+            const auto out_b = hal.import_host_memory(ctx_b, 0x10030000ULL, readback_b.data(), sizeof(readback_b)).value();
+            GpuComputeCmd copy_b{};
+            copy_b.kind = GpuCmdKind::CopyBuffer;
+            copy_b.queue = GpuQueueKind::Transfer;
+            copy_b.src_buffer_id = shared_in_b.value().buffer_id;
+            copy_b.dst_buffer_id = out_b.buffer_id;
+            copy_b.byte_count = sizeof(readback_b);
+            st.check(hal.submit_batch(ctx_b, ArrayRef<GpuComputeCmd>(&copy_b, 1u)).is_ok() &&
+                     readback_b[0] == 3.5f && readback_b[15] == 3.5f,
+                     "nv_comp.gate7_ctx_b_continues_and_preserves_vram_after_ctx_a_tdr");
+
+            keel::discard(hal.release_export_token(tok.value().export_token));
+            st.check(hal.destroy_context(ctx_a).is_ok() && hal.destroy_context(ctx_b).is_ok(),
+                     "nv_comp.gate7_contexts_destroyed_cleanly");
+        }
+
+        st.check(hal.destroy_context(ctx_k).is_ok(), "nv_comp.kernel_ctx_destroyed_cleanly");
+        global_gpu_compute_registry().clear();
+        nv_comp.shutdown();
     }
 
     keel::println("cmdeck test_drivers_host: passed={} failed={}", st.passed, st.failed);

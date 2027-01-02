@@ -8,6 +8,7 @@
 #include "cmdeck/drivers/i2c_hid.h"
 #include "cmdeck/drivers/intel_gpu.h"
 #include "cmdeck/drivers/nic_drivers.h"
+#include "cmdeck/drivers/nvidia_compute.h"
 #include "cmdeck/drivers/nvidia_display.h"
 #include "cmdeck/drivers/nvme.h"
 #include "cmdeck/drivers/ps2_kbd.h"
@@ -31,6 +32,7 @@
 #include "cmdeck/kernel/device_manager.h"
 #include "cmdeck/kernel/driver_registry.h"
 #include "cmdeck/kernel/fdt.h"
+#include "cmdeck/kernel/gpu_compute_hal.h"
 #include "cmdeck/kernel/input_hal.h"
 #include "cmdeck/kernel/smp.h"
 #include "keel/format.h"
@@ -83,6 +85,9 @@ struct BootDriverRuntime final : public KeyboardSource, public PointerSource {
     UniquePtr<IntelGlEs3Context> intel_ctx{};
     UniquePtr<AmdDisplayDevice> amd_gpu{};
     UniquePtr<NvidiaDisplayDevice> nvidia_gpu{};
+    StaticArray<UniquePtr<NvidiaComputeDevice>, 4> nvidia_compute_gpus{};
+    StaticArray<PcieBdf, 4> nvidia_compute_bdfs{};
+    usize nvidia_compute_count = 0u;
     UniquePtr<VcMailbox> rpi_mbox{};
     UniquePtr<RpiHvsDisplayDevice> rpi_hvs{};
     UniquePtr<V3dDevice> rpi_v3d{};
@@ -719,6 +724,36 @@ CMDECK_ABI i32 probe_native_gpu(const CmdeckKernelApi* api) noexcept {
     const StringRef cmd = boot_cmdline();
 
 #if defined(__x86_64__)
+    // Register GpuPciCore descriptors for all PCI class 0x03 GPUs (active display AND headless secondary dGPUs).
+    if (dm->is_pcie_ready()) {
+        const auto all_devs = dm->pcie_bus().devices();
+        for (usize i = 0u; i < all_devs.size(); ++i) {
+            const PcieDeviceInfo& pd = all_devs[i];
+            if (pd.class_code != 0x03u) continue;
+            GpuPciCore core{};
+            core.pci_bdf = pd.bdf;
+            core.vendor_id = pd.vendor_id;
+            core.device_id = pd.device_id;
+            core.class_code = pd.class_code;
+            core.subclass = pd.subclass;
+            core.prog_if = pd.prog_if;
+            core.revision_id = pd.revision;
+            if (pd.bars[0].is_mmio) {
+                core.bar0_phys = pd.bars[0].phys_addr;
+                core.bar0_size = pd.bars[0].size;
+            }
+            if (pd.bars[1].is_mmio) {
+                core.bar1_phys = pd.bars[1].phys_addr;
+                core.bar1_size = pd.bars[1].size;
+            }
+            if (pd.bars[2].is_mmio) {
+                core.bar2_phys = pd.bars[2].phys_addr;
+                core.bar2_size = pd.bars[2].size;
+            }
+            keel::discard(global_gpu_compute_registry().register_pci_core(core));
+        }
+    }
+
     const bool want_intel = (cmd.find("display=native") != kInvalidIndex) ||
                             (cmd.find("display=intel") != kInvalidIndex);
     const bool want_amd = (cmd.find("display=native") != kInvalidIndex) ||
@@ -757,6 +792,8 @@ CMDECK_ABI i32 probe_native_gpu(const CmdeckKernelApi* api) noexcept {
             if (ig->init_pci(*dm->pages(), dm->pcie_bus(), pd, opts).is_ok()) {
                 dm->register_display_driver(ig.get(), ig->backend_name());
                 dm->register_gles3_hooks(&rt, &native_gles3_ensure_trampoline, &native_gles3_release_trampoline);
+                keel::discard(global_gpu_compute_registry().update_pci_core_display(
+                    pd.bdf, ig.get(), 0u, 256ULL << 20));
                 keel::println("[CMDECK] Intel GPU: {} (3d={})", ig->backend_name(), ig->has_3d_engine() ? "yes" : "no");
                 rt.intel_gpu = keel::move(ig);
                 return 0;
@@ -773,6 +810,8 @@ CMDECK_ABI i32 probe_native_gpu(const CmdeckKernelApi* api) noexcept {
             if (!ag) break;
             if (ag->init_pci(*dm->pages(), dm->pcie_bus(), pd, 2u).is_ok()) {
                 dm->register_display_driver(ag.get(), ag->backend_name());
+                keel::discard(global_gpu_compute_registry().update_pci_core_display(
+                    pd.bdf, ag.get(), 0u, 256ULL << 20));
                 keel::println("[CMDECK] AMD Display: {}", ag->backend_name());
                 rt.amd_gpu = keel::move(ag);
                 return 0;
@@ -801,6 +840,8 @@ CMDECK_ABI i32 probe_native_gpu(const CmdeckKernelApi* api) noexcept {
             nopts.scanout_buffers = 2u;
             if (ng->init_pci(*dm->pages(), dm->pcie_bus(), pd, nopts).is_ok()) {
                 dm->register_display_driver(ng.get(), ng->backend_name());
+                keel::discard(global_gpu_compute_registry().update_pci_core_display(
+                    pd.bdf, ng.get(), 0u, 256ULL << 20));
                 keel::println("[CMDECK] NVIDIA Display: {} (head={} wndw={} iso={})",
                               ng->backend_name(),
                               ng->active_head(),
@@ -937,12 +978,144 @@ CMDECK_ABI i32 probe_audio(const CmdeckKernelApi* api) noexcept {
     return -1;
 }
 
+CMDECK_ABI i32 probe_nvidia_compute(const CmdeckKernelApi* api) noexcept;
+
+CMDECK_ABI u32 active_nvidia_compute_count() noexcept {
+    return as<u32>(runtime().nvidia_compute_count);
+}
+
+const CmdeckNvidiaComputeCtlService g_nvidia_compute_ctl_svc{
+    1u,
+    as<u32>(sizeof(CmdeckNvidiaComputeCtlService)),
+    &probe_nvidia_compute,
+    &active_nvidia_compute_count,
+};
+
+CMDECK_ABI i32 probe_nvidia_compute(const CmdeckKernelApi* api) noexcept {
+    if (!api || !api->device_manager) return -1;
+    auto* dm = static_cast<DeviceManager*>(api->device_manager);
+    if (!dm->pages() || !dm->is_pcie_ready()) return -1;
+
+    keel::discard(dm->register_service("gpu.compute.nvidia.ctl",
+                                       const_cast<CmdeckNvidiaComputeCtlService*>(&g_nvidia_compute_ctl_svc)));
+
+    const StringRef cmd = boot_cmdline();
+    if (cmd.find("compute=off") != kInvalidIndex || cmd.find("nvidia_compute=0") != kInvalidIndex) {
+        return -1;
+    }
+
+    auto& rt = runtime();
+    rt.dm = dm;
+    const auto devs = dm->pcie_bus().devices();
+    usize bound = 0u;
+    for (usize i = 0u; i < devs.size() && rt.nvidia_compute_count < rt.nvidia_compute_gpus.size(); ++i) {
+        const PcieDeviceInfo& pd = devs[i];
+        if (pd.class_code != 0x03u || pd.vendor_id != kNvidiaPciVendorId) continue;
+        bool already_bound = false;
+        for (usize k = 0u; k < rt.nvidia_compute_count; ++k) {
+            if (rt.nvidia_compute_bdfs[k] == pd.bdf) {
+                already_bound = true;
+                break;
+            }
+        }
+        if (already_bound) continue;
+
+        const auto cls = classify_nvidia_gpu_pci_id(pd.vendor_id, pd.device_id);
+        if (!cls.has_value()) continue;
+
+        NvidiaComputeInitOptions copts{};
+        if (const auto core = global_gpu_compute_registry().find_pci_core(pd.bdf); core.has_value()) {
+            copts.shares_engine_with_ui = core.value().shares_engine_with_ui;
+            copts.reserved_display_bytes = core.value().reserved_display_bytes;
+        }
+
+        Array<u8> gsp_fw{};
+        Array<u8> booter_fw{};
+        if (dm->is_data_mounted() && !cls.value().firmware_dir.empty()) {
+            String p1 = String::from("/data/firmware/nvidia/");
+            p1.append(cls.value().firmware_dir);
+            p1.append("/gsp.bin");
+            auto fr1 = keel::fs_read_file(p1.as_ref());
+            if (fr1.is_ok() && !fr1.value().empty()) {
+                gsp_fw = keel::move(fr1.value());
+            } else {
+                String p2 = String::from("/data/firmware/nvidia/");
+                p2.append(cls.value().firmware_dir);
+                p2.append("/gsp/gsp-570.bin");
+                auto fr2 = keel::fs_read_file(p2.as_ref());
+                if (fr2.is_ok() && !fr2.value().empty()) {
+                    gsp_fw = keel::move(fr2.value());
+                }
+            }
+            if (!gsp_fw.empty()) {
+                copts.gsp_firmware_blob = ByteRef(gsp_fw.data(), gsp_fw.size());
+            }
+
+            // Load Heavy-Secure SEC2 `booter_load.bin` (`booter_load-570.bin`) for PLM WPR2 setup
+            String b1 = String::from("/data/firmware/nvidia/");
+            b1.append(cls.value().firmware_dir);
+            b1.append("/booter_load.bin");
+            auto br1 = keel::fs_read_file(b1.as_ref());
+            if (br1.is_ok() && !br1.value().empty()) {
+                booter_fw = keel::move(br1.value());
+            } else {
+                String b2 = String::from("/data/firmware/nvidia/");
+                b2.append(cls.value().firmware_dir);
+                b2.append("/gsp/booter_load-570.bin");
+                auto br2 = keel::fs_read_file(b2.as_ref());
+                if (br2.is_ok() && !br2.value().empty()) {
+                    booter_fw = keel::move(br2.value());
+                }
+            }
+            if (!booter_fw.empty()) {
+                copts.booter_load_blob = ByteRef(booter_fw.data(), booter_fw.size());
+            }
+        }
+        if (copts.gsp_firmware_blob.empty()) {
+            copts.allow_simulated_gsp = (cmd.find("nvidia_gsp=sim") != kInvalidIndex);
+            copts.enable_host_execution_mirror = copts.allow_simulated_gsp;
+        }
+
+        auto nvc = make_unique<NvidiaComputeDevice>();
+        if (!nvc) break;
+        if (nvc->init_pci(*dm->pages(), dm->pcie_bus(), pd, copts).is_ok()) {
+            const CmdeckGpuComputeOps ops = nvc->make_abi_ops();
+            if (const auto ar = global_gpu_compute_registry().register_adapter(ops); ar.is_ok()) {
+                if (rt.nvidia_compute_count == 0u) {
+                    keel::discard(dm->register_service("gpu.compute.nvidia", nvc.get()));
+                }
+                GpuComputeCaps caps{};
+                keel::discard(nvc->query_caps(caps));
+                keel::println("[CMDECK] NVIDIA Compute #{}: {} sm={} usable_vram={} MiB mode={}",
+                              ar.value(),
+                              nvc->chip_info().name,
+                              nvc->chip_info().sm_version,
+                              caps.usable_vram_bytes >> 20,
+                              caps.shares_engine_with_ui ? "shared-display+compute" : "dedicated-headless-dgpu");
+                rt.nvidia_compute_bdfs[rt.nvidia_compute_count] = pd.bdf;
+                rt.nvidia_compute_gpus[rt.nvidia_compute_count++] = keel::move(nvc);
+                ++bound;
+            }
+        }
+    }
+    return (rt.nvidia_compute_count > 0u || bound > 0u) ? 0 : -1;
+}
+
 CMDECK_ABI void remove_boot_rt(const CmdeckKernelApi*) noexcept {
     auto& rt = runtime();
     if (usb_audio_is_bus_attached()) {
         usb_audio_detach_bus();
     }
     native_gles3_release_trampoline(&rt);
+    for (usize i = 0u; i < rt.nvidia_compute_count; ++i) {
+        if (rt.nvidia_compute_gpus[i]) {
+            global_gpu_compute_registry().unregister_adapter(rt.nvidia_compute_gpus[i].get());
+            rt.nvidia_compute_gpus[i]->shutdown();
+            rt.nvidia_compute_gpus[i].reset();
+        }
+    }
+    rt.nvidia_compute_count = 0u;
+    global_gpu_compute_registry().clear();
     if (rt.mali_gpu) { rt.mali_gpu->shutdown(); rt.mali_gpu.reset(); }
     if (rt.rk_vop2) { rt.rk_vop2->shutdown(); rt.rk_vop2.reset(); }
     if (rt.rpi_v3d) { rt.rpi_v3d->shutdown(); rt.rpi_v3d.reset(); }
@@ -980,6 +1153,7 @@ CMDECK_DRIVER(wired_nic, DriverClass::Net, 40u, "wired_nic", &probe_nics, nullpt
 CMDECK_DRIVER(virtio_gpu, DriverClass::Display, 50u, "virtio_gpu", &probe_virtio_gpu, nullptr)
 CMDECK_DRIVER(native_gpu, DriverClass::Display, 55u, "native_gpu", &probe_native_gpu, nullptr)
 CMDECK_DRIVER(audio_hda_usb, DriverClass::Audio, 60u, "audio_hda_usb", &probe_audio, nullptr)
+CMDECK_DRIVER(nvidia_compute, DriverClass::Gpu3d, 70u, "nvidia_compute", &probe_nvidia_compute, nullptr)
 
 void register_boot_drivers() noexcept {
     auto& reg = global_driver_registry();
@@ -991,6 +1165,7 @@ void register_boot_drivers() noexcept {
     keel::discard(reg.register_driver(cmdeck_builtin_driver_virtio_gpu()));
     keel::discard(reg.register_driver(cmdeck_builtin_driver_native_gpu()));
     keel::discard(reg.register_driver(cmdeck_builtin_driver_audio_hda_usb()));
+    keel::discard(reg.register_driver(cmdeck_builtin_driver_nvidia_compute()));
 }
 
 } // namespace cmdeck::drivers

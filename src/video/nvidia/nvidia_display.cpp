@@ -13,6 +13,7 @@ constexpr u32 kMaxWindows = 32u;
 
 // BAR0 PRI global, PBUS & Virtual-Function BAR1 MMU control registers
 constexpr usize kRegPmcBoot0 = 0x000000u;
+constexpr usize kRegPmcBoot42 = 0x000A00u;
 constexpr usize kRegPbusBar1Flush = 0x070000u; // bit 0 = trigger, bit 1 = pending
 constexpr usize kRegVfnBar1Block = 0xB80F40u;  // Turing/Ampere/Ada BAR1_BLOCK: bit 31 = VIRTUAL VMM mode
 
@@ -296,9 +297,9 @@ Error NvidiaDisplayDevice::init_mmio(PageBitmapAllocator& pages,
         return Error{ErrorCode::InvalidArgument, 0};
     }
 
-    // 1. Identify Turing / Ampere / Ada architecture via NV_PMC_BOOT_0 + PCI Device ID.
+    // 1. Identify Turing / Ampere / Ada / Blackwell architecture via NV_PMC_BOOT_0 / BOOT_42 + PCI Device ID.
     const auto pci_cls = classify_nvidia_gpu_pci_id(kNvidiaPciVendorId, device_id);
-    const auto boot_cls = parse_nvidia_pmc_boot0(bar0.read32(kRegPmcBoot0));
+    const auto boot_cls = parse_nvidia_pmc_boot(bar0.read32(kRegPmcBoot0), bar0.read32(kRegPmcBoot42));
     if (boot_cls.has_value()) {
         m_info = boot_cls.value();
         if (pci_cls.has_value() && pci_cls.value().arch == m_info.arch) {

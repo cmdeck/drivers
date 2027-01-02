@@ -20,31 +20,40 @@ inline constexpr u16 kNvidiaPciVendorId = 0x10DEu;
 
 enum class NvidiaArch : u8 {
     Unknown = 0,
-    Turing = 1,  // TU102/TU104/TU106/TU116/TU117 (NVDisplay v4.0, C57D/C57E/C57A)
-    Ampere = 2,  // GA102/GA103/GA104/GA106/GA107 (NVDisplay v4.1, C67D/C67E/C67A)
-    Ada = 3,     // AD102/AD103/AD104/AD106/AD107 (NVDisplay v4.2, C77D/C67E/C67A)
+    Turing = 1,    // TU102/TU104/TU106/TU116/TU117 (SM75, NVDisplay v4.0, C57D/C5C0/C5B5)
+    Ampere = 2,    // GA102/GA103/GA104/GA106/GA107 (SM86, NVDisplay v4.1, C67D/C7C0/C7B5)
+    Ada = 3,       // AD102/AD103/AD104/AD106/AD107 (SM89, NVDisplay v4.2, C77D/C9C0/C7B5)
+    Blackwell = 4, // GB202/GB203/GB205/GB206/GB207 (SM120, NVDisplay v5.0, C87D/CBC0/C9B5)
 };
 
 struct NvidiaChipInfo {
     NvidiaArch arch = NvidiaArch::Unknown;
-    u16 chipset = 0u;      // NV_PMC_BOOT_0[28:20] (e.g. 0x166 = TU106, 0x174 = GA104, 0x192 = AD102)
-    u8 revision = 0u;      // NV_PMC_BOOT_0[7:0]
-    u16 core_class = 0u;   // 0xC57D (Turing), 0xC67D (Ampere), 0xC77D (Ada)
-    u16 window_class = 0u; // 0xC57E (Turing), 0xC67E (Ampere/Ada)
-    u16 cursor_class = 0u; // 0xC57A (Turing), 0xC67A (Ampere/Ada)
+    u16 chipset = 0u;       // NV_PMC_BOOT_0[28:20] or NV_PMC_BOOT_42[29:20] (0x166=TU106..0x1B3=GB203)
+    u8 revision = 0u;       // Silicon revision
+    u16 core_class = 0u;    // 0xC57D (Turing), 0xC67D (Ampere), 0xC77D (Ada), 0xC87D (Blackwell)
+    u16 window_class = 0u;  // 0xC57E (Turing), 0xC67E (Ampere/Ada), 0xC87E (Blackwell)
+    u16 cursor_class = 0u;  // 0xC57A (Turing), 0xC67A (Ampere/Ada), 0xC87A (Blackwell)
+    u16 compute_class = 0u; // 0xC5C0 (Turing), 0xC7C0 (Ampere), 0xC9C0 (Ada), 0xCBC0 (Blackwell)
+    u16 copy_class = 0u;    // 0xC5B5 (Turing), 0xC7B5 (Ampere/Ada), 0xC9B5 (Blackwell)
+    u32 sm_version = 0u;    // 75 (Turing), 86 (Ampere), 89 (Ada), 120 (Blackwell GB20x)
+    u32 default_sms = 0u;   // Nominal SM count for the die family
+    u32 max_optin_smem_bytes = 65536u; // Max dynamic shared memory per workgroup
     bool needs_gsp_for_3d = true;
     StringRef firmware_dir{};
     StringRef name{};
 };
 
-/// Decodes `NV_PMC_BOOT_0` (`BAR0 + 0x000000`) for display-capable Turing, Ampere, and Ada dies.
+/// Decodes `NV_PMC_BOOT_0` (`BAR0 + 0x000000`) for Turing, Ampere, and Ada dies.
 [[nodiscard]] Optional<NvidiaChipInfo> parse_nvidia_pmc_boot0(u32 boot0) noexcept;
 
-/// Classifies display-capable NVIDIA GeForce / RTX / Workstation GPUs (GTX 16, RTX 20, RTX 30, RTX 40).
+/// Decodes `NV_PMC_BOOT_0` (`0x000000`) + `NV_PMC_BOOT_42` (`0x000A00`) across Turing, Ampere, Ada, and Blackwell.
+[[nodiscard]] Optional<NvidiaChipInfo> parse_nvidia_pmc_boot(u32 boot0, u32 boot42) noexcept;
+
+/// Classifies display- and compute-capable NVIDIA GeForce / RTX / Workstation GPUs (GTX 16, RTX 20/30/40/50).
 [[nodiscard]] Optional<NvidiaChipInfo> classify_nvidia_gpu_pci_id(u16 vendor_id,
                                                                   u16 device_id) noexcept;
 
-/// Queries total physical VRAM size in bytes from `BAR0` (`0x100CE0` on Turing, `0x1183A4` on Ampere/Ada).
+/// Queries total physical VRAM size in bytes from `BAR0` (`0x100CE0` on Turing, `0x1183A4` on Ampere/Ada/Blackwell).
 [[nodiscard]] u64 query_nvidia_vram_bytes(const GpuMmioIo& bar0, NvidiaArch arch) noexcept;
 
 struct NvidiaDisplayInitOptions {

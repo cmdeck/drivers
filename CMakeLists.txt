@@ -68,6 +68,10 @@ set(CMDECK_DRIVERS_EXTRA_SOURCES
     src/video/amd/amd_display.cpp
     src/video/nvidia/nvidia_chip.cpp
     src/video/nvidia/nvidia_display.cpp
+    src/video/nvidia/nvidia_mmu.cpp
+    src/video/nvidia/nvidia_gsp.cpp
+    src/video/nvidia/nvidia_sass_codegen.cpp
+    src/video/nvidia/nvidia_compute.cpp
     src/video/rpi/vc_mailbox.cpp
     src/video/rpi/bcm_hvs_display.cpp
     src/video/rpi/v3d_mmu_cle.cpp
@@ -154,6 +158,32 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Generic" OR CMDECK_KERNEL_FREESTANDING)
             )
             add_custom_target(cmdeck_drv_diag_raw ALL DEPENDS "${_DIAG_RAW}")
             set(CMDECK_DIAG_DRV_RAW_PATH "${_DIAG_RAW}" CACHE INTERNAL "Unsigned diag.drv ELF64 path")
+
+            set(_NVCOMP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/drv/nvidia_compute_drv.cpp")
+            set(_NVCOMP_OBJ "${CMAKE_CURRENT_BINARY_DIR}/nvidia_compute_drv.o")
+            set(_NVCOMP_RAW "${CMAKE_CURRENT_BINARY_DIR}/nvidia_compute_raw.elf")
+            add_custom_command(
+                OUTPUT "${_NVCOMP_OBJ}"
+                COMMAND "${CMAKE_CXX_COMPILER}" ${_DRV_TARGET_FLAGS}
+                    -ffreestanding -fno-exceptions -fno-rtti -nostdlib -nostdinc++ -fno-stack-protector
+                    -O2 -std=c++20 -DKEEL_FREESTANDING=1 -DCMDECK_BUILDING_DRV=1
+                    -fPIC ${_DRV_INC_FLAGS} -c "${_NVCOMP_SRC}" -o "${_NVCOMP_OBJ}"
+                DEPENDS "${_NVCOMP_SRC}"
+                        "${CMDECK_KERNEL_SOURCE_DIR}/include/cmdeck/abi/abi.h"
+                        "${CMDECK_KERNEL_SOURCE_DIR}/include/cmdeck/abi/driver_abi.h"
+                COMMENT "Compiling ELF64 driver module nvidia_compute_drv.o"
+                VERBATIM
+            )
+            add_custom_command(
+                OUTPUT "${_NVCOMP_RAW}"
+                COMMAND "${CMDECK_DRV_LLD}" -shared -z max-page-size=4096 -z separate-code -z now -z noexecstack
+                    "${_NVCOMP_OBJ}" -o "${_NVCOMP_RAW}"
+                DEPENDS "${_NVCOMP_OBJ}"
+                COMMENT "Linking unsigned ELF64 driver nvidia_compute_raw.elf"
+                VERBATIM
+            )
+            add_custom_target(cmdeck_drv_nvidia_compute_raw ALL DEPENDS "${_NVCOMP_RAW}")
+            set(CMDECK_NVIDIA_COMPUTE_DRV_RAW_PATH "${_NVCOMP_RAW}" CACHE INTERNAL "Unsigned nvidia_compute.drv ELF64 path")
         endif()
     endif()
 else()
